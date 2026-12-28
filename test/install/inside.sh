@@ -44,5 +44,6 @@ if bash /repo/install.sh doctor; then fail "doctor missed it"; fi
 echo "== uninstall keeps config and pairing"
 bash /repo/install.sh uninstall
 [ ! -e /etc/systemd/system/$N.service ] || fail "unit left behind"
-[ -e /opt/$N/config.yaml ] && [ -e /var/lib/$N/$N.state ] || fail "config or pairing removed"
+[ -e /opt/$N/config.yaml ] || fail "config removed"
+[ -e /var/lib/$N/$N.state ] || fail "pairing removed"
 echo "ALL PASS"
