@@ -161,10 +161,12 @@ switch, or `online` for an LMDI-100 that restarted. Remove **Lights** from the
 Home app when done. If macOS asks whether Python may accept incoming
 connections, allow it, or the iPhone cannot reach the bridge.
 
-## Not yet tested on hardware
+## Test status
 
-The bridge is tested against a simulated LMDI-100 (above). Still to check with
-the real one: the reply format (the manual shows both `R:GETLOAD` and
+**Home app: tested and working** on an iPhone, with the simulated LMDI-100
+(above): pairing, on and off, dimming, and wall-switch changes.
+
+**Real LMDI-100: not tested yet.** Still to check: the reply format (the manual shows both `R:GETLOAD` and
 `R: GETLOAD`; the bridge accepts either), that `STATUS LOAD` reports wall-switch
 changes, and the load ids of the office room.
 
