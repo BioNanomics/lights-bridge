@@ -1,36 +1,76 @@
 # lights-bridge
 
-Shows Wattstopper DLM lights in the Apple Home app, with no Node-RED in between.
-It appears there as a bridge named **Lights** with one dimmable light per DLM
-load, and talks to the LMDI-100 through a serial port:
+Control Wattstopper DLM lights from the Apple Home app on an iPhone. This program runs on
+a Raspberry Pi and appears in the Home app as **Lights**, with one tile per light.
 
 ```
-iPhone Home app ──WiFi──> lights-bridge (Pi) ──> serial port ──> LMDI-100 ──DLM──> loads
+iPhone ──WiFi──> lights-bridge ──> serial port ──> remote-serial-pico-v2 ──WiFi──> Pico W ──> LMDI-100 ──DLM──> lights
+                 └──────────── on the Raspberry Pi ───────────┘
 ```
 
-The serial port is normally a virtual one from `remote-serial-pico-v2`, which
-carries it over WiFi to a Pico wired to the LMDI-100. The LMDI-100 answers, so
-the Home app shows the level each light is really at, including after someone
-uses a wall switch.
+## The repositories
+
+| Repository | What it does |
+| --- | --- |
+| [remote-serial-pico-v2](https://github.com/BioNanomics/remote-serial-pico-v2) | Connects the Pi to the LMDI-100 over WiFi. **Set it up first** |
+| **lights-bridge** (this one) | Shows the lights in the Home app |
+| [blinds-bridge](https://github.com/BioNanomics/blinds-bridge) | The same for MechoNet blinds. Optional; it can run on the same Pi |
+
+<details>
+<summary>Words used here</summary>
+
+- **Raspberry Pi (the Pi):** the small computer this program runs on.
+- **Pico W:** a small WiFi board wired to the LMDI-100.
+- **Load:** one light, or group of lights, that DLM switches together. Each has an id from 1 to 64.
+- **LMDI-100:** the Wattstopper box that lets a computer control the DLM lights over RS-232.
+- **Serial port:** where this program sends its commands. `remote-serial-pico-v2`
+  makes one on the Pi for each Pico.
+
+</details>
+
+## Before you start
+
+- A Raspberry Pi with [remote-serial-pico-v2 installed](https://github.com/BioNanomics/remote-serial-pico-v2#part-1--set-up-the-raspberry-pi).
+- A Pico W [set up from that Pi](https://github.com/BioNanomics/remote-serial-pico-v2#part-2--load-the-software-onto-the-pico) and wired to the
+  LMDI-100 through an RS-232 to TTL converter.
+- The Pico's port [named](https://github.com/BioNanomics/remote-serial-pico-v2#naming-your-serial-ports) `Lights_pico`. Check that it
+  is connected with `remote-serial-pico status`.
+- An iPhone on the same WiFi network as the Pi.
+
+No LMDI-100 yet? You can [try it without one](#try-it-without-an-lmdi-100).
 
 ## Install
 
-On the Pi, with [remote-serial-pico-v2](https://github.com/BioNanomics/remote-serial-pico-v2) already running:
+1. On the Pi, download it and run the installer. The first run creates the
+   settings file and does not start anything yet:
+   ```bash
+   git clone https://github.com/BioNanomics/lights-bridge.git
+   cd lights-bridge
+   sudo ./install.sh
+   ```
+2. Open the settings file:
+   ```bash
+   sudo nano /opt/lights-bridge/config.yaml
+   ```
+   Set the port, and add one line per light: the name to show, and the load's DLM id.
+   ```yaml
+   Port: /opt/remote-serial-pico/ports/Lights_pico
+   Light.Kitchen: 1
+   ```
+3. Run the installer again to start it, then check it:
+   ```bash
+   sudo ./install.sh
+   sudo ./install.sh doctor
+   ```
+4. [Pair it with the Home app](#pair-it-with-the-home-app).
 
-```bash
-git clone https://github.com/BioNanomics/lights-bridge.git
-cd lights-bridge
-sudo ./install.sh                                  # first run: creates the config
-sudo nano /opt/lights-bridge/config.yaml
-sudo ./install.sh                                  # starts the service
-sudo ./install.sh doctor                           # checks it
-```
+`Port:` is the only link to `remote-serial-pico-v2`; any serial port wired to the
+LMDI-100 works. The other settings are explained in
+[config.example.yaml](config.example.yaml). Nothing else may use the port at the
+same time, so stop an older Node-RED flow first.
 
-`Port:` in the config is the only link to `remote-serial-pico-v2`: any serial
-port wired to the LMDI-100 works. All settings are explained in
-[config.example.yaml](config.example.yaml). To update, `git pull` and run
-`sudo ./install.sh` again. `sudo ./install.sh uninstall` removes the service and
-keeps the config and the pairing.
+**Update:** `git pull`, then `sudo ./install.sh`. **Remove:** `sudo ./install.sh
+uninstall`, which keeps the settings and the pairing.
 
 ## Pair it with the Home app
 
@@ -145,4 +185,9 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 bash test/install/run.sh      # the installer, in a container; needs Docker
 ```
 
-This code started in `remote-serial-pico-v2` (PR #4) and has its history there.
+## Background
+
+This code started in [remote-serial-pico-v2 PR #4](https://github.com/BioNanomics/remote-serial-pico-v2/pull/4) and has its
+earlier history there. It replaces the lights part of
+[node-red-bridge](https://github.com/BioNanomics/node-red-bridge), Raj's Node-RED
+flow, whose repository also has the [LMDI-100 manual](https://github.com/BioNanomics/node-red-bridge/blob/main/docs/LMDI_Serial_Protocol.pdf).
