@@ -1,0 +1,2 @@
+# Pinned: test an upgrade on the bench first.
+HAP-python==6.0.1

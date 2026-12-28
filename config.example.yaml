@@ -1,0 +1,19 @@
+# lights-bridge configuration: flat `key: value` lines.
+# install.sh copies this to /opt/lights-bridge/config.yaml once and never
+# overwrites it. After an edit: sudo ./install.sh
+
+# The serial port of the LMDI-100. remote-serial-pico-v2 puts one here per
+# board, under the board's name in its serial map.
+Port: /opt/remote-serial-pico/ports/Lights_pico
+
+# One line per light: the name the Home app shows, and the load's DLM id
+# (1-64). The Home app remembers a light by its id, so lines can be reordered
+# or renamed. These ids are the ones Raj's Node-RED flow used.
+# Light.Kitchen: 1
+# Light.Kitchen Island: 2
+# Light.Living: 3
+
+# Optional: the HomeKit port (the blinds bridge uses 51826), and seconds
+# between asking the LMDI-100 for every level (0: only on connect).
+# HomeKitPort: 51827
+# PollSeconds: 300
