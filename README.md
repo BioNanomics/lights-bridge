@@ -2,6 +2,10 @@
 
 Control Wattstopper DLM lights from the Apple Home app on an iPhone. This program runs on
 a Raspberry Pi and appears in the Home app as **Lights**, with one tile per light.
+A change made at the wall shows in the Home app too.
+
+This repository is only the lights program. Carrying its commands over WiFi to the
+lights controller is the job of `remote-serial-pico-v2`, which you install first.
 
 ```
 iPhone ──WiFi──> lights-bridge ──> serial port ──> remote-serial-pico-v2 ──WiFi──> Pico W ──> LMDI-100 ──DLM──> lights
@@ -33,13 +37,34 @@ iPhone ──WiFi──> lights-bridge ──> serial port ──> remote-serial
 - A Raspberry Pi with [remote-serial-pico-v2 installed](https://github.com/BioNanomics/remote-serial-pico-v2#part-1--set-up-the-raspberry-pi).
 - A Pico W [set up from that Pi](https://github.com/BioNanomics/remote-serial-pico-v2#part-2--load-the-software-onto-the-pico) and wired to the
   LMDI-100 through an RS-232 to TTL converter.
+  See [Wiring](#wiring).
 - The Pico's port [named](https://github.com/BioNanomics/remote-serial-pico-v2#naming-your-serial-ports) `Lights_pico`. Check that it
   is connected with `remote-serial-pico status`.
 - An iPhone on the same WiFi network as the Pi.
 
 No LMDI-100 yet? You can [try it without one](#try-it-without-an-lmdi-100).
 
+## Wiring
+
+Between the Pico W and the RS-232 to TTL converter:
+
+| Pico W | Converter |
+| --- | --- |
+| GP4 (sends) | RXD |
+| GP5 (receives) | TXD |
+| GND | GND |
+| 3.3 V | VCC |
+
+Sending goes to receiving, so the two data wires cross. This is the wiring that works
+with the real LMDI-100 (2026-12-29). The older diagram in `remote-serial-pico-v2`
+(`img/2.jpg`) shows TX to TX and RX to RX; do not follow it. The converter's
+serial plug goes to the LMDI-100. Never wire RS-232 straight to the Pico: its
+pins are 3.3 V.
+
 ## Install
+
+Did this Pi already run the lights from `remote-serial-pico-v2`? Then follow
+[Move from the old version](#move-from-the-bridge-inside-remote-serial-pico-v2) instead.
 
 1. On the Pi, download it and run the installer. The first run creates the
    settings file and does not start anything yet:
@@ -57,10 +82,19 @@ No LMDI-100 yet? You can [try it without one](#try-it-without-an-lmdi-100).
    Port: /opt/remote-serial-pico/ports/Lights_pico
    Light.Kitchen: 1
    ```
+   Not sure of the ids? See [Find the load numbers](#find-the-load-numbers).
 3. Run the installer again to start it, then check it:
    ```bash
    sudo ./install.sh
    sudo ./install.sh doctor
+   ```
+   A good result looks like this:
+   ```
+   OK    HAP-python 6.0.1
+   OK    config /opt/lights-bridge/config.yaml
+   OK    port /opt/remote-serial-pico/ports/Lights_pico
+   OK    service running
+   OK    pairing file private
    ```
 4. [Pair it with the Home app](#pair-it-with-the-home-app).
 
@@ -71,6 +105,66 @@ same time, so stop an older Node-RED flow first.
 
 **Update:** `git pull`, then `sudo ./install.sh`. **Remove:** `sudo ./install.sh
 uninstall`, which keeps the settings and the pairing.
+
+## Find the load numbers
+
+Each light has an id from 1 to 64, set when the DLM room was installed. To see which
+ids exist, ask the LMDI-100. This only asks; it switches nothing:
+
+```bash
+printf 'GETLOAD 1&2&3&4&5&6&7&8\r' | sudo tee /opt/remote-serial-pico/ports/Lights_pico >/dev/null
+sleep 2
+sudo grep GETLOAD /opt/remote-serial-pico/data/ptyserver.log | tail -2
+```
+
+Only loads that exist answer, for example `R:GETLOAD 1 100` (load 1 is at 100 %).
+Repeat with 9 to 16 and so on if the room has more. To learn which light an id is,
+add it to `config.yaml` with any name, switch it in the Home app, and see
+which light changes. Then correct the name.
+
+## Move from the bridge inside remote-serial-pico-v2
+
+New installations can skip this section.
+
+An earlier version ran from `/opt/remote-serial-pico`, with the same service name,
+`lights-bridge`. These steps keep its pairing, rooms and names. Nothing restarts
+except the lights.
+
+1. Save the way back, and check that both files are there:
+   ```bash
+   mkdir -m 700 ~/lights-backup
+   sudo cp -p /etc/systemd/system/lights-bridge.service /opt/remote-serial-pico/data/lights-bridge.state ~/lights-backup/
+   sudo ls -l ~/lights-backup
+   ```
+2. Install without starting. The old service keeps running:
+   ```bash
+   git clone https://github.com/BioNanomics/lights-bridge.git
+   cd lights-bridge
+   sudo ./install.sh
+   ```
+3. Copy the `Light.` lines from `/opt/remote-serial-pico/config.yaml` into
+   `/opt/lights-bridge/config.yaml`. `LightsBoard: X` becomes
+   `Port: /opt/remote-serial-pico/ports/X`, and the optional settings lose their
+   prefix: `LightsBridgePort` is now `HomeKitPort`, `LightsPollSeconds` is `PollSeconds`.
+4. Switch over. The pairing file has to be in place before the new version starts:
+   ```bash
+   sudo systemctl stop lights-bridge.service
+   sudo install -o lights-bridge -g lights-bridge -m 600 /opt/remote-serial-pico/data/lights-bridge.state /var/lib/lights-bridge/
+   sudo ./install.sh && sudo ./install.sh doctor
+   ```
+
+**The way back:**
+
+```bash
+sudo systemctl stop lights-bridge.service
+sudo cp -p ~/lights-backup/lights-bridge.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start lights-bridge.service
+```
+
+The old program, settings and pairing file are still in `/opt/remote-serial-pico`. Do not
+run that version's `remote-serial-pico install` after moving: it puts its own
+lights service back. A version from `main` does not have the lights bridge.
 
 ## Pair it with the Home app
 
@@ -84,6 +178,16 @@ the setup code can add it.
 2. On an iPhone on the same WiFi: **Home** → **+** → **Add Accessory** →
    **More options…** → **Lights** → **Add Anyway** → enter the setup code.
 
+**No setup code in the log?** The code is printed only when the bridge starts, and
+the Pi drops old log lines. While the bridge is not paired yet, restart it and
+it prints a new code; the old one stops working:
+
+```bash
+sudo systemctl restart lights-bridge.service
+```
+
+A bridge that is already paired prints no code and needs none.
+
 The Home app knows each light by its **load id**, so reordering or renaming
 lines keeps its room and settings; changing a load id makes it a new light.
 After editing the `Light.` lines: `sudo systemctl restart lights-bridge.service`.
@@ -93,14 +197,18 @@ After editing the `Light.` lines: `sudo systemctl restart lights-bridge.service`
 | | Line | When |
 |---|---|---|
 | sends | `LOAD <load> <level>\r` | a light switched or dimmed in the Home app (0 = off). On goes back to the light's last brightness, 100 the first time |
-| sends | `STATUS LOAD\r` | every time the port opens, and after `S:ONLINE`: subscribe to level changes |
+| sends | `STATUS LOAD\r` | every time the port opens, after `S:ONLINE`, and when the LMDI-100 answers again after a break: subscribe to level changes |
 | sends | `GETLOAD 1&2&3\r` | the same times, and every `PollSeconds` |
 | reads | `R:GETLOAD <load> <level>` | the answer to GETLOAD, one line per load |
 | reads | `S:LOAD <load> <level>` | a level changed, from anywhere (wall switch, scene, the Home app) |
 | reads | `S:ONLINE` | the LMDI-100 powered up and forgot the subscription |
 
 `R:LOAD …` is only an acknowledgement (the manual says so), so it is not taken
-as a level; the Home app shows what `GETLOAD` and `S:LOAD` report. A level of
+as a level; the Home app shows what `GETLOAD` and `S:LOAD` report. It does show
+that the command arrived: while a Pico is offline its port stays open and what is
+written to it is lost, so a command that gets no answer within 3 seconds is
+an error in the Home app. The bridge then asks again every 10 seconds, and
+reads all levels as soon as the LMDI-100 answers. A level of
 255 means the LMDI-100 cannot read that load: the bridge logs it and leaves the
 light as it was.
 
@@ -119,9 +227,10 @@ in CR LF.
 | What you see | What it means |
 |---|---|
 | **Lights** does not appear under More options | The iPhone is not on the Pi's network, or the bridge is not running: `systemctl status lights-bridge.service` |
-| A light shows **No Response** after a change | The bridge could not write to the board's port: the Pico is not connected. `remote-serial-pico status`, then `sudo journalctl -u lights-bridge.service -n 30` |
+| A light shows **No Response** after a change | The LMDI-100 did not answer: the Pico is not connected, or the wiring between it and the LMDI-100 is loose. The lights come back by themselves, about 10 seconds after the connection does. `remote-serial-pico status`, then `sudo journalctl -u lights-bridge.service -n 30`. After a power loss, `remote-serial-pico status` can still say "connected" for a while: on 2026-12-29 it took more than 15 minutes |
 | Lights work from the Home app but never show wall-switch changes | `STATUS LOAD` is not getting through or the LMDI-100 is not answering: with `remote-serial-pico-v2`, `grep -i "load" /opt/remote-serial-pico/data/ptyserver.log` shows what went each way. The poll still corrects the Home app every `PollSeconds` |
 | "the LMDI-100 cannot read its level" in the journal | The LMDI-100 answered 255 for that load: a DLM wiring or load-id problem, not the bridge |
+| No setup code in the log | See [Pair it with the Home app](#pair-it-with-the-home-app) |
 | Need to pair again | Remove **Lights** from the Home app, then `sudo systemctl stop lights-bridge.service`, delete `lights-bridge.state` in `/var/lib/lights-bridge`, start it again and pair with the new setup code |
 
 ## Try it without an LMDI-100
@@ -157,18 +266,46 @@ python3 test/fake_lmdi.py --pty /tmp/lights-sim/ports/Lights_sim
 
 Pair with the setup code the bridge prints. The first terminal shows every
 command that arrives. Type `switch 1 70` there to play someone using a wall
-switch, or `online` for an LMDI-100 that restarted. Remove **Lights** from the
+switch, `online` for an LMDI-100 that restarted, or `unplug` and `plug` for a
+Pico that goes offline and comes back. Remove **Lights** from the
 Home app when done. If macOS asks whether Python may accept incoming
 connections, allow it, or the iPhone cannot reach the bridge.
 
+## Check it on the real lights
+
+After an install or an update:
+
+1. `sudo ./install.sh doctor` shows only `OK`.
+2. The tiles show the right names, and the levels the lights really have.
+3. Switch each light on and off in the Home app, and dim it. The real light follows.
+4. Change each light at the wall. Its tile follows within a few seconds.
+5. `sudo systemctl restart lights-bridge.service`. The tiles come back with the same levels,
+   without pairing again.
+6. Unplug the lights Pico. When you change a light in the Home app, it shows an error or
+   **No Response** after about 3 seconds. Without a change it can take up to
+   `PollSeconds` (5 minutes). Change a light at the wall meanwhile.
+7. Plug the Pico in again and wait a minute. The tiles come back and show the wall change.
+
+Make sure which Pico you unplug: follow the serial cable, the lights Pico is the one
+connected to the LMDI-100.
+
 ## Test status
 
-**Home app: tested and working** on an iPhone, with the simulated LMDI-100
-(above): pairing, on and off, dimming, and wall-switch changes.
+**Real LMDI-100** (firmware 1.20, loads 1, 2 and 3), from an iPhone, on 2026-12-29:
 
-**Real LMDI-100: not tested yet.** Still to check: the reply format (the manual shows both `R:GETLOAD` and
-`R: GETLOAD`; the bridge accepts either), that `STATUS LOAD` reports wall-switch
-changes, and the load ids of the office room.
+| Tested | Result |
+| --- | --- |
+| Move from the old version | Pairing, names and levels kept |
+| On, off and dimming from the Home app, all three lights | Works |
+| Change at the wall, **Living (load 3) only** | Shows in the Home app |
+| Restart of the service | Same levels, no new pairing |
+| Lights Pico unplugged | All three tiles show **No Response** |
+| Lights Pico plugged in again | All three tiles come back, with a change made at the wall meanwhile (Living) |
+
+**Not tested on the real lights yet:** changes at the wall for loads 1 and 2, a change in the Home app
+while the Pico is unplugged, the LMDI-100 losing its power, and a light
+coming back on at its last brightness after a restart. The automatic tests cover
+these with the simulated LMDI-100.
 
 ## Security
 
@@ -189,7 +326,7 @@ bash test/install/run.sh      # the installer, in a container; needs Docker
 
 ## Background
 
-This code started in [remote-serial-pico-v2 PR #4](https://github.com/BioNanomics/remote-serial-pico-v2/pull/4) and has its
-earlier history there. It replaces the lights part of
+This code started in `remote-serial-pico-v2`. Its earlier history is in the branch
+[backup/lights-bridge](https://github.com/BioNanomics/remote-serial-pico-v2/commits/backup/lights-bridge) there. It replaces the lights part of
 [node-red-bridge](https://github.com/BioNanomics/node-red-bridge), Raj's Node-RED
 flow, whose repository also has the [LMDI-100 manual](https://github.com/BioNanomics/node-red-bridge/blob/main/docs/LMDI_Serial_Protocol.pdf).
