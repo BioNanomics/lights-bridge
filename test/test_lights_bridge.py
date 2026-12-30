@@ -61,6 +61,19 @@ class Commands(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lb.set_command(1, bad)
 
+    def test_what_a_change_in_the_home_app_asks_for(self):
+        for values, level in (({'On': True}, 40), ({'On': 1}, 40), ({'On': 1.0}, 40),
+                              ({'On': False}, 0), ({'On': 0}, 0), ({'On': 0.0}, 0),
+                              ({'Brightness': 70}, 70), ({'Brightness': 70.6}, 70), ({'Brightness': 0}, 0),
+                              ({'On': 1, 'Brightness': 70}, 70), ({'On': True, 'Brightness': 70}, 70),
+                              ({'On': 0, 'Brightness': 70}, 0), ({'On': False, 'Brightness': 70}, 0)):
+            self.assertEqual(lb.wanted_level(values, 40), level, values)
+        for values in ({}, {'On': None}, {'On': 2}, {'On': -1}, {'On': '1'}, {'On': 'true'}, {'On': []},
+                       {'Brightness': None}, {'Brightness': '40'}, {'Brightness': True}, {'Brightness': 101},
+                       {'Brightness': -1}, {'On': 1, 'Brightness': None}, {'On': None, 'Brightness': 40}):
+            with self.assertRaises(ValueError, msg=values):
+                lb.wanted_level(values, 40)
+
     def test_what_the_lmdi_says_is_read(self):
         self.assertEqual(lb.parse_line('R:GETLOAD 3 100'), ('level', 3, 100))
         self.assertEqual(lb.parse_line('R: GETLOAD 1 45 '), ('level', 1, 45))
@@ -368,11 +381,12 @@ class HomeKit(unittest.TestCase):
         self.write(living, On=False, Brightness=70)
         self.assertEqual(self.sent(), b'LOAD 3 0\r')
 
-    def test_a_slider_drag_that_repeats_a_level_sends_it_once(self):
+    def test_every_change_is_sent_even_the_same_level_again(self):
+        # The light may have been changed at the wall in between.
         kitchen = self.lights[0]
-        for value in (30, 30, 30, 55):
-            self.write(kitchen, Brightness=value)
-        self.assertEqual(self.sent(), b'LOAD 1 30\rLOAD 1 55\r')
+        for value in (30, 30, 55):
+            self.assertIsNone(self.write(kitchen, Brightness=value))
+        self.assertEqual(self.sent(), b'LOAD 1 30\rLOAD 1 30\rLOAD 1 55\r')
 
     def test_the_level_the_lmdi_reports_is_what_the_home_app_shows(self):
         fb = lb.Feedback(self.settings, self.line, self.lights)

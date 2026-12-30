@@ -64,10 +64,6 @@ log = logging.getLogger('lights_bridge')
 # Gap between two commands on the serial line.
 COMMAND_GAP_S = 0.1
 
-# Dragging a light's slider sends a stream of levels; the same level to the
-# same light within this window is sent once.
-REPEAT_WINDOW_S = 1.0
-
 # How long to wait before opening the port again after it went away.
 REOPEN_S = 2.0
 
@@ -120,6 +116,30 @@ def level_value(value):
     if not 0 <= level <= 100:
         raise ValueError(f'level must be 0-100, got {value!r}')
     return level
+
+
+def wanted_level(values, last):
+    """The level that one change from the Home app asks for.
+
+    values has 'On', 'Brightness' or both; last is the level that On alone goes back to.
+    HomeKit allows 1 and 0 for true and false. Anything else is a ValueError: a change
+    that is not understood must not look done.
+    """
+    on = level = None
+    if 'On' in values:
+        on = values['On']
+        if not isinstance(on, (bool, int, float)) or on not in (0, 1):
+            raise ValueError(f'On must be true or false, got {on!r}')
+    if 'Brightness' in values:
+        level = values['Brightness']
+        if isinstance(level, bool) or not isinstance(level, (int, float)):
+            raise ValueError(f'Brightness must be a number, got {level!r}')
+        level = level_value(level)
+    if on is None and level is None:
+        raise ValueError('neither On nor Brightness')
+    if on is not None and not on:
+        return 0
+    return last if level is None else level
 
 
 def set_command(load, level):
@@ -425,20 +445,34 @@ def build_driver(settings, line, apps=None):
 
         def __init__(self, light):
             self.light = light
+            self.turn = asyncio.Lock()
 
         async def on_set(self, values, context):
+            light = self.light
             by_name = {char.display_name: value for char, value in values.items()}
-            level = self.light.level_for(by_name)
-            if level is None:
-                return
+            change = '%s set %s (load %d) to %s' % (
+                host_of(context.client_addr), light.display_name, light.load,
+                ', '.join(f'{name}={value!r}' for name, value in by_name.items()))
             try:
-                await asyncio.get_running_loop().run_in_executor(None, self.light.send, level)
+                # One at a time, in the order they came: On goes back to the brightness
+                # that the change before it set.
+                async with self.turn:
+                    level = wanted_level(by_name, light.dim)
+                    await asyncio.get_running_loop().run_in_executor(None, light.send, level)
+                    if level > 0:
+                        light.dim = level
+            except ValueError as e:
+                log.error('%s: refused, not sent: %s', change, e)
+                raise HapStatusError(HAP_SERVER_STATUS.INVALID_VALUE_IN_REQUEST) from e
             except OSError as e:
-                log.error('light %s (load %d): could not reach the LMDI-100 at %s: %s',
-                          self.light.display_name, self.light.load, line.path, e)
+                log.error('%s: error, could not reach the LMDI-100 at %s: %s', change, line.path, e)
                 # The write is undone, and the Home app shows the light as not responding.
                 raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE) from e
-            asyncio.get_running_loop().call_soon(self.light.show, level)
+            except asyncio.CancelledError:
+                log.error('%s: error, it took too long or the app hung up', change)
+                raise
+            log.info('%s: sent level %d, answered', change, level)
+            asyncio.get_running_loop().call_soon(light.show, level)
 
     class Light(Accessory):
         category = CATEGORY_LIGHTBULB
@@ -449,7 +483,6 @@ def build_driver(settings, line, apps=None):
             super().__init__(driver, name, aid=AID_BASE + load)
             self.load = load
             self.dim = saved.get(load)   # the level On goes back to
-            self.last_sent = (None, 0.0)
             self.set_info_service(manufacturer='Wattstopper (DLM)', model='LMDI-100 load',
                                   serial_number=f'load-{load}')
             svc = self.add_preload_service('Lightbulb', chars=['Brightness'])
@@ -465,27 +498,12 @@ def build_driver(settings, line, apps=None):
             """False makes the Home app show "No Response" when it reads the light."""
             return line.answering
 
-        def level_for(self, values):
-            """The level to send for one Home app write (None: nothing to send)."""
-            if values.get('On') is False:
-                return 0
-            if 'Brightness' in values:
-                return level_value(values['Brightness'])
-            if values.get('On') is True:
-                return self.dim
-            return None
-
         def send(self, level):
-            last_level, last_time = self.last_sent
-            if level == last_level and time.monotonic() - last_time < REPEAT_WINDOW_S:
-                return
             if not line.answering:
                 # Waiting for each change in turn would hold up the Home app: it gets
                 # its answers one after another, and a dragged slider sends many.
-                raise NoAnswer('no answer to the last command; is the Pico connected?')
+                raise NoAnswer('not sent, no answer to the last command; is the Pico connected?')
             line.request(set_command(self.load, level), f'R: LOAD {self.load} {level}')
-            self.last_sent = (level, time.monotonic())
-            log.info('light %s (load %d) -> %d', self.display_name, self.load, level)
 
         def show(self, level):
             """Show a level in the Home app: off keeps the brightness to come back to."""
@@ -498,7 +516,35 @@ def build_driver(settings, line, apps=None):
             if self.on.get_value() != (level > 0):
                 self.on.set_value(level > 0)
 
-    driver = AccessoryDriver(port=settings['hap_port'], persist_file=settings['state_file'])
+    class Driver(AccessoryDriver):
+        def _set_characteristics_for_controller(self, chars_query, client_addr, *args, **kwargs):
+            """HAP-python leaves out a change to a light that does not exist, so an app that
+            still shows a removed light was told it was done. Answer that with an error.
+            """
+            changes = [c for c in chars_query['characteristics'] if 'value' in c]
+            unknown = [c for c in changes if not self.has(c['aid'], c['iid'])]
+            answer = super()._set_characteristics_for_controller(chars_query, client_addr, *args, **kwargs)
+            if not unknown:
+                return answer
+            for c in unknown:
+                log.error('%s set %s.%s to %r: refused, not sent: there is no such light',
+                          host_of(client_addr), c['aid'], c['iid'], c['value'])
+            return self.with_unknown(answer, changes, unknown)
+
+        def has(self, aid, iid):
+            accessory = self.accessory if aid == self.accessory.aid else self.accessory.accessories.get(aid)
+            return accessory is not None and accessory.get_characteristic(aid, iid) is not None
+
+        async def with_unknown(self, answer, changes, unknown):
+            answer = await answer   # None: all the others were done
+            others = answer['characteristics'] if answer else [
+                {'aid': c['aid'], 'iid': c['iid'], 'status': HAP_SERVER_STATUS.SUCCESS}
+                for c in changes if c not in unknown]
+            return {'characteristics': others + [
+                {'aid': c['aid'], 'iid': c['iid'], 'status': HAP_SERVER_STATUS.RESOURCE_DOES_NOT_EXIST}
+                for c in unknown]}
+
+    driver = Driver(port=settings['hap_port'], persist_file=settings['state_file'])
     apps.driver = driver
     bridge = Bridge(driver, 'Lights')
     bridge.set_info_service(manufacturer='BioNanomics', model='Lights bridge')
@@ -509,6 +555,10 @@ def build_driver(settings, line, apps=None):
         lights.append(light)
     driver.add_accessory(bridge)
     return driver, lights
+
+
+def host_of(client_addr):
+    return client_addr[0] if client_addr else 'unknown'
 
 
 class HomeApps:
@@ -536,7 +586,7 @@ class HomeApps:
 
     def read(self, client_addr, light, ok):
         """An app read a value of a light, and got it (ok) or an error."""
-        host = client_addr[0] if client_addr else 'unknown'
+        host = host_of(client_addr)
         (self.missing.discard if ok else self.missing.add)(host)
         if (host, ok) not in self.reads:   # one line for all the values of all the lights
             self.reads[host, ok] = {}

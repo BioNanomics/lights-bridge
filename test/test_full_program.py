@@ -253,6 +253,32 @@ class FullProgram(unittest.TestCase):
             phone.send('PUT', '/characteristics', {'characteristics': [
                 {'aid': light.aid, 'iid': light.iid_manager.get_iid(light.brightness), 'value': level}]})
 
+    def tell(self, phone, *changes):
+        """One encrypted request from an iPhone, as (load, name, value) each.
+        Returns the statuses in order, None when the bridge said that all is done."""
+        query = []
+        for load, name, value in changes:
+            light = self.lights[load]
+            char = {'On': light.on, 'Brightness': light.brightness}[name]
+            query.append({'aid': light.aid, 'iid': light.iid_manager.get_iid(char), 'value': value})
+        return self.put(phone, query)
+
+    def put(self, phone, query):
+        before = len(phone.answers)
+        phone.send('PUT', '/characteristics', {'characteristics': query})
+        self.assertTrue(wait_for(lambda: len(phone.answers) > before), 'no answer')
+        body = phone.answers[-1][1]
+        if body is None:
+            return None
+        status = {(c['aid'], c['iid']): c['status'] for c in body['characteristics']}
+        return [status.get((c['aid'], c['iid'])) for c in query]
+
+    def loads_sent(self):
+        """The LOAD commands since the last call."""
+        sent = [c for c in self.room.commands if c.startswith('LOAD ')]
+        self.room.commands.clear()
+        return sent
+
     def shows(self, load, on, brightness=None):
         light = self.lights[load]
         return wait_for(lambda: light.on.get_value() == on
@@ -264,6 +290,119 @@ class FullProgram(unittest.TestCase):
         self.assertEqual(self.room.levels, {1: 30, 2: 0, 3: 0})
         self.assertTrue(self.shows(1, True, 30))
         self.assertEqual(self.read_status(1), 0)
+
+    def test_a_tap_reaches_every_light_whichever_way_on_and_off_are_written(self):
+        # 2026-12-30: tapping a tile did nothing, and the app was told it was done.
+        self.start()
+        phone = self.phone()
+        for load in (1, 2, 3):
+            for on, off in ((True, False), (1, 0)):
+                with self.subTest(load=load, on=on):
+                    self.assertIsNone(self.tell(phone, (load, 'Brightness', 40)))
+                    self.loads_sent()
+                    self.assertIsNone(self.tell(phone, (load, 'On', off)))
+                    self.assertEqual(self.loads_sent(), [f'LOAD {load} 0'])
+                    self.assertEqual(self.room.levels[load], 0)
+                    self.assertTrue(self.shows(load, False, 40))
+                    self.assertIsNone(self.tell(phone, (load, 'On', on)))
+                    self.assertEqual(self.loads_sent(), [f'LOAD {load} 40'], 'back at the last brightness')
+                    self.assertEqual(self.room.levels[load], 40)
+                    self.assertTrue(self.shows(load, True, 40))
+
+    def test_on_and_brightness_together(self):
+        self.start()
+        phone = self.phone()
+        for on, off in ((True, False), (1, 0)):
+            with self.subTest(on=on):
+                self.assertIsNone(self.tell(phone, (1, 'On', on), (1, 'Brightness', 70)))
+                self.assertEqual(self.loads_sent(), ['LOAD 1 70'])
+                self.assertIsNone(self.tell(phone, (1, 'On', off), (1, 'Brightness', 30)))
+                self.assertEqual(self.loads_sent(), ['LOAD 1 0'], 'off wins')
+
+    def test_a_scene_with_several_lights(self):
+        self.start()
+        phone = self.phone()
+        for on, off in ((True, False), (1, 0)):
+            with self.subTest(on=on):
+                for load in (1, 2, 3):
+                    self.tell(phone, (load, 'Brightness', 20 + load))
+                self.tell(phone, (1, 'On', off))
+                self.loads_sent()
+                self.assertIsNone(self.tell(phone, (1, 'On', on), (2, 'On', off),
+                                            (3, 'On', on), (3, 'Brightness', 60)))
+                self.assertEqual(sorted(self.loads_sent()), ['LOAD 1 21', 'LOAD 2 0', 'LOAD 3 60'])
+
+    def test_a_slider_drag_arrives_complete_and_in_order(self):
+        self.start()
+        phone = self.phone()
+        levels = [3, 24, 28, 28, 35, 53, 52]
+        self.drag(phone, 1, levels)
+        self.assertTrue(wait_for(lambda: len(phone.answers) == len(levels)))
+        self.assertEqual(self.loads_sent(), [f'LOAD 1 {level}' for level in levels])
+        self.drag(phone, 1, [30])   # and a tap right behind it, before the answer
+        self.assertIsNone(self.tell(phone, (1, 'On', 1)))
+        self.assertTrue(wait_for(lambda: len(phone.answers) == len(levels) + 2))
+        self.assertEqual(self.loads_sent(), ['LOAD 1 30', 'LOAD 1 30'])
+
+    def test_a_change_the_bridge_does_not_understand_is_an_error(self):
+        self.start()
+        phone = self.phone()
+        self.tell(phone, (1, 'Brightness', 40))
+        self.loads_sent()
+        for name, value in (('On', 2), ('On', '1'), ('On', 'true'), ('On', None), ('Brightness', '50'),
+                            ('Brightness', True), ('Brightness', 150), ('Brightness', None)):
+            with self.subTest(name=name, value=value):
+                self.assertNotIn(self.tell(phone, (1, name, value)), (None, [0]))
+                self.assertTrue(self.shows(1, True, 40), 'the tile is as before')
+        self.assertEqual(self.loads_sent(), [])
+
+    def test_a_change_to_a_light_that_does_not_exist_is_an_error(self):
+        # An app can still show a light that was taken out of config.yaml.
+        self.start()
+        phone = self.phone()
+        light = self.lights[1]
+        iid = light.iid_manager.get_iid(light.on)
+        gone, here = {'aid': 150, 'iid': iid, 'value': 1}, {'aid': light.aid, 'iid': iid, 'value': 1}
+        self.assertEqual(self.put(phone, [gone]), [-70409])
+        self.assertEqual(self.put(phone, [{'aid': light.aid, 'iid': 99, 'value': 1}]), [-70409])
+        self.assertEqual(self.loads_sent(), [])
+        self.assertEqual(self.put(phone, [gone, here]), [-70409, 0])
+        self.assertEqual(self.loads_sent(), ['LOAD 1 100'], 'the other light is still switched')
+
+    def test_a_tap_while_the_pico_is_offline_is_an_error(self):
+        self.start()
+        phone = self.phone()
+        self.tell(phone, (1, 'Brightness', 40))
+        self.room.keyboard('unplug')
+        self.assertEqual(self.tell(phone, (1, 'On', 0)), [NO_RESPONSE])
+        self.assertEqual(self.tell(phone, (1, 'On', 1), (2, 'On', 1)), [NO_RESPONSE] * 2)
+        self.assertEqual(self.room.levels[1], 40)
+
+    def test_the_log_has_every_change_and_what_became_of_it(self):
+        self.start()
+        phone = self.phone()
+        lb.logging.disable(lb.logging.NOTSET)
+        with self.assertLogs('lights_bridge') as log:
+            self.tell(phone, (1, 'On', 1), (1, 'Brightness', 40))
+            self.tell(phone, (1, 'On', 0))
+            self.tell(phone, (2, 'On', 2))
+            self.put(phone, [{'aid': 150, 'iid': 9, 'value': 1}])
+            self.room.keyboard('unplug')
+            self.tell(phone, (3, 'On', True))
+            self.tell(phone, (3, 'On', True))
+        lb.logging.disable(lb.logging.CRITICAL)
+        host = phone.sock.getsockname()[0]
+        said = [r.getMessage() for r in log.records if ' set ' in r.getMessage()]
+        for line, start in zip(said, (
+                'Kitchen (load 1) to On=1, Brightness=40: sent level 40, answered',
+                'Kitchen (load 1) to On=0: sent level 0, answered',
+                'Kitchen Island (load 2) to On=2: refused, not sent: ',
+                '150.9 to 1: refused, not sent: ',
+                'Living (load 3) to On=True: error, could not reach ',
+                'Living (load 3) to On=True: error, could not reach '), strict=True):
+            self.assertTrue(line.startswith(f'{host} set {start}'), line)
+        self.assertIn("no answer to 'LOAD 3 100'", said[4])
+        self.assertIn('not sent, no answer to the last command', said[5])
 
     def test_a_change_at_the_wall_shows_in_the_home_app(self):
         self.start()
@@ -545,7 +684,7 @@ class FullProgram(unittest.TestCase):
         self.room.commands.clear()
         self.start()
         self.assertTrue(self.shows(2, True, 70), 'a light that is on shows its level')
-        self.assertIsNone(self.write(1, On=True))
+        self.assertIsNone(self.tell(self.phone(), (1, 'On', 1)))
         self.assertEqual(self.room.levels[1], 40)
 
 
