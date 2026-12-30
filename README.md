@@ -225,7 +225,8 @@ the levels 20 seconds later, it does so again, at most four times in all. The pa
 HomeKit's config number do not change. The log says who read the lights and what they got:
 `sudo journalctl -u lights-bridge.service | grep "read the lights"`.
 
-The app is told that a change is done only after the LMDI-100 has acknowledged it. A change the bridge
+The app is told that a change is done only after the LMDI-100 has acknowledged it. That shows that the command
+arrived, not that the light followed; see the known problem under [Test status](#test-status). A change the bridge
 cannot pass on, or does not understand, is an error. The log has every change to a light, what was
 asked for and what became of it: `sudo journalctl -u lights-bridge.service | grep " set "`.
 
@@ -312,6 +313,9 @@ connected to the LMDI-100.
 
 ## Test status
 
+The program in this version is the one from `51783cb`. The tables name the version that each test was made with, so a
+**Failed** for an older one shows why the next was needed.
+
 **Real LMDI-100** (firmware 1.20, loads 1, 2 and 3), from an iPhone, on 2026-12-29:
 
 | Tested | Result |
@@ -347,15 +351,18 @@ On 2026-12-30:
 | `34b94c1`: Living tapped off, about 18:24 | **Failed.** The app showed off, the light stayed on, and the tile went back to on |
 | `51783cb`: service restarted at 18:35:34 with Kitchen off, Kitchen tapped on at 18:38:39 | **Works.** The light came on at 51 %, its last brightness |
 | `51783cb`: all three tiles tapped off and on, 18:39 to 18:40 | **Works.** Each light went off, and came back at its last brightness: 51, 96 and 58 % |
+| `51783cb`: unplugged at about 18:44, iPhone connected, Living tapped off and its slider dragged to 0 % | **Works.** The slider went back to 58 %, the real level, and all tiles showed **No Response**. All 9 changes got an error and the lights stayed on. The bridge disconnected the iPhone at 18:44:20, and it was back within a second |
+| `51783cb`: plugged in again, bridge ready at 18:45:09 | **Works.** The iPhone read all three lights without an error 3 seconds later: 51, 96 and 58 % |
+| `51783cb`: all three tiles tapped off and on after that, 18:46 | **Works, but Living needed a second tap to go off**, see the known problem below |
 
 `73cbbdc` sent the levels to the open app when the Pico was back, which did not help. `a075c8d` made the
 app connect and read again: that works when the Pico is lost, not when it is back. `34b94c1` also
-announces the bridge again when the Pico is back, and in all three tests the open app then came back
+announces the bridge again when the Pico is back, and in all four tests since the open app came back
 by itself. One announcement was enough each time, so the repeats were never needed.
 
-The failed taps came from a bug that was there since the first version: the iPhone sends on and off as `1` and
-`0`, and the bridge only knew `true` and `false`. It told the app that the change was done, sent nothing and logged
-nothing. Sliders send a brightness, so they worked. `51783cb` fixes that. The failed taps are not in the log; that
+The failed taps came from a bug that was there since the first version: for a tap the iPhone sends on and
+off as `1` and `0`, and the bridge only knew `true` and `false`. It told the app that the change was done, sent nothing
+and logged nothing. Sliders send a brightness, and `false` at 0 %, so they worked. `51783cb` fixes that. The failed taps are not in the log; that
 they were sent as `1` and `0` too is concluded from the taps logged since.
 
 In the failed test of 2026-12-29 the bridge logged an error for each of the 17 changes, but one after another,
@@ -364,17 +371,22 @@ the app's next look at the tile had to wait for it too. Now all of them come aft
 opening the app checks the connection. Opening the app was retested at 19:28; the bridge noticed the
 outage from the app's own reading, not from the 5-minute poll.
 
+**Known problem: a tap right after opening the app can be lost.** On 2026-12-30 at 18:46:03 the iPhone connected,
+the bridge asked for all levels, and Living was tapped off in the same second. The LMDI-100 acknowledged
+`LOAD 3 0`, but then reported Living at 58 still. A second tap 3 seconds later worked. It is the only one of 180
+acknowledged commands in the log that had no effect, and the only one that was sent while the LMDI-100 was still reporting levels.
+So that is the likely cause, not a proven one. The app was told that the change was done; the bridge does not
+check the level afterwards or send the command again.
+
 **Still open on the real lights:**
 
-- The unplug test with `51783cb`. It passed with `34b94c1`; the code that notices the loss and the return is
-  the same, but what happens to a change was rewritten.
 - Changes at the wall compared with the tiles for Kitchen and Kitchen Island (loads 1 and 2).
 - Scenes that switch several lights.
 - The LMDI-100 losing its power.
 
 The automatic tests cover the bridge's side of these with the simulated LMDI-100, not what the iPhone shows.
 
-### Open question: the kitchen lights came on by themselves
+### Open question: lights came on by themselves
 
 In the 19:28 retest the Kitchen light (load 1) came on when the Pico was switched off. Nobody had
 switched it. What the log shows:
