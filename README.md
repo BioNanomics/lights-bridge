@@ -225,6 +225,10 @@ the levels 20 seconds later, it does so again, at most four times in all. The pa
 HomeKit's config number do not change. The log says who read the lights and what they got:
 `sudo journalctl -u lights-bridge.service | grep "read the lights"`.
 
+The app is told that a change is done only after the LMDI-100 has acknowledged it. A change the bridge
+cannot pass on, or does not understand, is an error. The log has every change to a light, what was
+asked for and what became of it: `sudo journalctl -u lights-bridge.service | grep " set "`.
+
 The bridge holds the port open to read these, and opens it again when PtyServer
 restarts (the port then points to a new pty) or the board comes back. Nothing
 else should read the lights port while the bridge runs: two readers would each
@@ -290,10 +294,11 @@ After an install or an update:
 
 1. `sudo ./install.sh doctor` shows only `OK`.
 2. The tiles show the right names, and the levels the lights really have.
-3. Switch each light on and off in the Home app, and dim it. The real light follows.
+3. Tap each tile off and on in the Home app, and dim it with the slider. The real light follows, and
+   on goes back to the last brightness.
 4. Change each light at the wall. Its tile follows within a few seconds.
-5. `sudo systemctl restart lights-bridge.service`. The tiles come back with the same levels,
-   without pairing again.
+5. Switch one light off, then `sudo systemctl restart lights-bridge.service`. The tiles come back with
+   the same levels, without pairing again. Tap the light on: it goes back to its last brightness.
 6. Unplug the lights Pico, close the Home app and wait 15 seconds. Open it again: the tiles
    should show **No Response** within about 5 seconds. Drag a slider: the real light does
    nothing, and the app should not keep showing the new level. Change a light at the wall
@@ -312,7 +317,7 @@ connected to the LMDI-100.
 | Tested | Result |
 | --- | --- |
 | Move from the old version | Pairing, names and levels kept |
-| On, off and dimming from the Home app, all three lights | Works |
+| Dimming from the Home app, down to off, all three lights | Works. The log of that day has slider changes only; tapping a tile was found not to work on 2026-12-30, see below |
 | Change at the wall, **Living (load 3) only** | Shows in the Home app |
 | Restart of the service | Same levels, no new pairing |
 | Lights Pico unplugged, about 18:05, no change made in the app | All three tiles showed **No Response**, after the 5-minute poll had noticed |
@@ -332,13 +337,26 @@ On 2026-12-30:
 | `a075c8d`: unplugged at about 16:40 and again at 16:54, Home app left open | All tiles changed to **No Response** by themselves. The iPhone was back 16 seconds and 0.14 seconds after it was disconnected |
 | `a075c8d`: plugged in again, bridge ready at 16:44:56 and 16:57:33, Home app left open | **Failed**, twice. The iPhone was disconnected but came back only after 4 and 6 minutes, so the tiles still showed **No Response** |
 | `34b94c1`: unplugged at about 17:35, Home app left open | All three tiles changed to **No Response** by themselves. The iPhone was not connected when the Pico was lost. It connected by itself 21 seconds after the bridge had noticed, and got the error at once |
-| `34b94c1`: plugged in again at about 17:37, Home app left open | **Works, one test so far.** The tiles came back by themselves. The iPhone was back about 3 seconds after the bridge had the Pico again, and read all three lights without an error |
+| `34b94c1`: plugged in again at about 17:37, Home app left open | **Works.** The tiles came back by themselves. The iPhone was back about 3 seconds after the bridge had the Pico again, and read all three lights without an error |
+| `34b94c1`: unplugged at about 17:58, iPhone connected at that moment | **Works.** The bridge disconnected the iPhone at 17:58:31. It was back 13 seconds later and showed **No Response** |
+| `34b94c1`: plugged in again, bridge ready at 17:59:49 | **Works.** The iPhone read all three lights without an error 3 seconds later |
+| `34b94c1`: unplugged at about 18:01, iPhone connected, Kitchen slider moved | **Works.** The slider went back to 100 % by itself, the real level. All 43 changes got an error and none reached the light. The bridge disconnected the iPhone at 18:01:32. It was back 29 seconds later and showed **No Response** |
+| `34b94c1`: plugged in again, bridge ready at 18:02:34 | **Works.** The iPhone read all three lights without an error 3 seconds later, and the slider worked again |
+| `34b94c1`: change at the wall, about 18:05, **Living (load 3) only** | Shows in the Home app |
+| `34b94c1`: service restarted at 18:18:33 with Kitchen off, Kitchen tapped on at about 18:20 | **Failed.** The app showed 51 %, the light stayed off. The saved brightness was right, the tap was not passed on |
+| `34b94c1`: Living tapped off, about 18:24 | **Failed.** The app showed off, the light stayed on, and the tile went back to on |
+| `51783cb`: service restarted at 18:35:34 with Kitchen off, Kitchen tapped on at 18:38:39 | **Works.** The light came on at 51 %, its last brightness |
+| `51783cb`: all three tiles tapped off and on, 18:39 to 18:40 | **Works.** Each light went off, and came back at its last brightness: 51, 96 and 58 % |
 
 `73cbbdc` sent the levels to the open app when the Pico was back, which did not help. `a075c8d` made the
 app connect and read again: that works when the Pico is lost, not when it is back. `34b94c1` also
-announces the bridge again when the Pico is back, and in the one test so far the open app then came back
-by itself. One announcement was enough, so the repeats were not needed. In that test the bridge had no iPhone to
-disconnect when the Pico was lost; that part was seen working with `a075c8d` only.
+announces the bridge again when the Pico is back, and in all three tests the open app then came back
+by itself. One announcement was enough each time, so the repeats were never needed.
+
+The failed taps came from a bug that was there since the first version: the iPhone sends on and off as `1` and
+`0`, and the bridge only knew `true` and `false`. It told the app that the change was done, sent nothing and logged
+nothing. Sliders send a brightness, so they worked. `51783cb` fixes that. The failed taps are not in the log; that
+they were sent as `1` and `0` too is concluded from the taps logged since.
 
 In the failed test of 2026-12-29 the bridge logged an error for each of the 17 changes, but one after another,
 3 seconds each. In a replay on a computer the seventh error of a drag came after 21 seconds, and
@@ -348,12 +366,11 @@ outage from the app's own reading, not from the 5-minute poll.
 
 **Still open on the real lights:**
 
-- A repeat of the unplug test with `34b94c1`, with the iPhone connected at the moment the Pico is lost.
-- Moving a slider while the Pico is unplugged, with the latest version. The bridge refuses the change, but the
-  app may not show an error: with `73cbbdc` it did not.
+- The unplug test with `51783cb`. It passed with `34b94c1`; the code that notices the loss and the return is
+  the same, but what happens to a change was rewritten.
 - Changes at the wall compared with the tiles for Kitchen and Kitchen Island (loads 1 and 2).
+- Scenes that switch several lights.
 - The LMDI-100 losing its power.
-- A light that was off coming back on at its last brightness after a restart of the service.
 
 The automatic tests cover the bridge's side of these with the simulated LMDI-100, not what the iPhone shows.
 
@@ -385,8 +402,12 @@ switched it. What the log shows:
 - **And again that day, just before the 17:35 unplug test:** at 17:34:45 a motion sensor reported the room
   occupied, after it had been vacant since 16:00, and in the same second load 1 began to rise, to 100. The Pico
   still answered at 17:34:51. No `LOAD` command and no wall button press was logged at that time, and after the
-  Pico was back the bridge only asked for levels. Load 2 stayed off. It had last been switched off by a command,
-  load 1 by the room becoming vacant. A guess: the room switches on again only what it switched off itself.
+  Pico was back the bridge only asked for levels. Load 2 stayed off.
+- **Kitchen Island too, at 18:15:13 that day:** load 2 began to rise, to 96, in the same second as a motion sensor
+  report. The bridge had sent it no command since switching it off at 17:25:37, and no wall button press was logged. The room had
+  been occupied all along. So an earlier guess here, that the room switches on again only what it switched off
+  itself, does not hold. What decides which light comes on is not known. A wall button that the LMDI-100 does not report
+  is possible as well: the log has presses of one button only.
 - **Losing the Pico alone did not switch a light on:** in the outages at 16:40 and 16:54 that day, with the
   room vacant, all three loads were at 0 before and after.
 
