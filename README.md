@@ -198,7 +198,7 @@ After editing the `Light.` lines: `sudo systemctl restart lights-bridge.service`
 |---|---|---|
 | sends | `LOAD <load> <level>\r` | a light switched or dimmed in the Home app (0 = off). On goes back to the light's last brightness, 100 the first time |
 | sends | `STATUS LOAD\r` | every time the port opens, after `S:ONLINE`, and when the LMDI-100 answers again after a break: subscribe to level changes |
-| sends | `GETLOAD 1&2&3\r` | the same times, and every `PollSeconds` |
+| sends | `GETLOAD 1&2&3\r` | the same times, every `PollSeconds`, and when the Home app reads the lights after 10 seconds without a word from the LMDI-100 |
 | reads | `R:GETLOAD <load> <level>` | the answer to GETLOAD, one line per load |
 | reads | `S:LOAD <load> <level>` | a level changed, from anywhere (wall switch, scene, the Home app) |
 | reads | `S:ONLINE` | the LMDI-100 powered up and forgot the subscription |
@@ -206,9 +206,10 @@ After editing the `Light.` lines: `sudo systemctl restart lights-bridge.service`
 `R:LOAD …` is only an acknowledgement (the manual says so), so it is not taken
 as a level; the Home app shows what `GETLOAD` and `S:LOAD` report. It does show
 that the command arrived: while a Pico is offline its port stays open and what is
-written to it is lost, so a command that gets no answer within 3 seconds is
-an error in the Home app. The bridge then asks again every 10 seconds, and
-reads all levels as soon as the LMDI-100 answers. A level of
+written to it is lost. So when a command gets no answer within 3 seconds, the
+bridge sends the Home app an error. Until the LMDI-100 answers again, it refuses
+every change at once and does not write it to the port. It asks again every 10
+seconds, and reads all levels as soon as there is an answer. A level of
 255 means the LMDI-100 cannot read that load: the bridge logs it and leaves the
 light as it was.
 
@@ -227,7 +228,7 @@ in CR LF.
 | What you see | What it means |
 |---|---|
 | **Lights** does not appear under More options | The iPhone is not on the Pi's network, or the bridge is not running: `systemctl status lights-bridge.service` |
-| A light shows **No Response** after a change | The LMDI-100 did not answer: the Pico is not connected, or the wiring between it and the LMDI-100 is loose. The lights come back by themselves, about 10 seconds after the connection does. `remote-serial-pico status`, then `sudo journalctl -u lights-bridge.service -n 30`. After a power loss, `remote-serial-pico status` can still say "connected" for a while: on 2026-12-29 it took more than 15 minutes |
+| A light shows **No Response**, or keeps loading after a change | The LMDI-100 did not answer: the Pico is not connected, or the wiring between it and the LMDI-100 is loose. The lights come back by themselves, about 10 seconds after the connection does. `remote-serial-pico status`, then `sudo journalctl -u lights-bridge.service -n 30`. After a power loss, `remote-serial-pico status` can still say "connected" for a while: on 2026-12-29 it took more than 15 minutes |
 | Lights work from the Home app but never show wall-switch changes | `STATUS LOAD` is not getting through or the LMDI-100 is not answering: with `remote-serial-pico-v2`, `grep -i "load" /opt/remote-serial-pico/data/ptyserver.log` shows what went each way. The poll still corrects the Home app every `PollSeconds` |
 | "the LMDI-100 cannot read its level" in the journal | The LMDI-100 answered 255 for that load: a DLM wiring or load-id problem, not the bridge |
 | No setup code in the log | See [Pair it with the Home app](#pair-it-with-the-home-app) |
@@ -281,9 +282,10 @@ After an install or an update:
 4. Change each light at the wall. Its tile follows within a few seconds.
 5. `sudo systemctl restart lights-bridge.service`. The tiles come back with the same levels,
    without pairing again.
-6. Unplug the lights Pico. When you change a light in the Home app, it shows an error or
-   **No Response** after about 3 seconds. Without a change it can take up to
-   `PollSeconds` (5 minutes). Change a light at the wall meanwhile.
+6. Unplug the lights Pico, close the Home app and wait 15 seconds. Open it again: the tiles
+   should show **No Response** within about 5 seconds. Drag a slider: the real light does
+   nothing, and the app should not keep showing the new level. Change a light at the wall
+   meanwhile.
 7. Plug the Pico in again and wait a minute. The tiles come back and show the wall change.
 
 Make sure which Pico you unplug: follow the serial cable, the lights Pico is the one
@@ -299,13 +301,19 @@ connected to the LMDI-100.
 | On, off and dimming from the Home app, all three lights | Works |
 | Change at the wall, **Living (load 3) only** | Shows in the Home app |
 | Restart of the service | Same levels, no new pairing |
-| Lights Pico unplugged | All three tiles show **No Response** |
+| Lights Pico unplugged, about 18:05, no change made in the app | All three tiles showed **No Response**, after the 5-minute poll had noticed |
+| Lights Pico unplugged, about 19:13, lights changed in the app | **Failed.** The tiles first showed the old levels without a warning. After a slider drag, Living stayed at 100 % and kept loading, without **No Response** |
 | Lights Pico plugged in again | All three tiles come back, with a change made at the wall meanwhile (Living) |
 
-**Not tested on the real lights yet:** changes at the wall for loads 1 and 2, a change in the Home app
-while the Pico is unplugged, the LMDI-100 losing its power, and a light
-coming back on at its last brightness after a restart. The automatic tests cover
-these with the simulated LMDI-100.
+In the failed test the bridge logged an error for each of the 17 changes, but one after another,
+3 seconds each. In a replay on a computer the seventh error of a drag came after 21 seconds, and
+the app's next look at the tile had to wait for it too. Now all of them come after 3 seconds, and
+opening the app checks the connection. **This fix is not tested on the real lights yet**, and what
+the iPhone shows after an error is up to the Home app.
+
+**Also not tested on the real lights yet:** changes at the wall for loads 1 and 2, the LMDI-100
+losing its power, and a light coming back on at its last brightness after a restart. The automatic
+tests cover these with the simulated LMDI-100.
 
 ## Security
 

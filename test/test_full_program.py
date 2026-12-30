@@ -1,7 +1,9 @@
 """Runs the whole program, main() with its threads and its HomeKit server,
 against the stand-in LMDI-100 of fake_lmdi.py on a virtual serial port."""
 import asyncio
+import json
 import os
+import re
 import select
 import socket
 import sys
@@ -10,6 +12,7 @@ import threading
 import time
 import tty
 import unittest
+import uuid
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -70,13 +73,73 @@ class Room(fake_lmdi.FakeLmdi):
         os.write(self.fd, data)
 
 
+class Phone:
+    """An iPhone's connection to the bridge: real network, real encryption.
+
+    Only the pairing is skipped: both ends are simply given the same key.
+    """
+
+    def __init__(self, driver):
+        from pyhap.hap_crypto import HAPCrypto
+        self.answers = []   # (seconds since the first request, body), in the order they came
+        self.first = None
+        self.sock = socket.create_connection((driver.state.address, driver.state.port), 5)
+        port = self.sock.getsockname()[1]
+        ends = []
+
+        def connected():
+            ends[:] = [c for c in list(driver.http_server.connections.values()) if c.peername[1] == port]
+            return ends
+        assert wait_for(connected)
+        key = os.urandom(32)
+        ends[0].handler.is_encrypted = True
+        ends[0].handler.client_uuid = uuid.uuid4()
+        ends[0].hap_crypto = HAPCrypto(key)
+        self.crypto = HAPCrypto(key, client_side=True)
+        self.thread = threading.Thread(target=self.read, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.sock.shutdown(socket.SHUT_RDWR)
+        self.thread.join(5)
+        self.sock.close()
+
+    def send(self, method, path, body=None):
+        self.first = self.first or time.monotonic()
+        body = json.dumps(body).encode() if body else b''
+        head = f'{method} {path} HTTP/1.1\r\nHost: lights\r\nContent-Length: {len(body)}\r\n\r\n'
+        self.sock.sendall(b''.join(self.crypto.encrypt(head.encode() + body)))
+
+    def read(self):
+        buf = b''
+        while True:
+            try:
+                data = self.sock.recv(4096)
+            except OSError:
+                return
+            if not data:
+                return
+            self.crypto.receive_data(data)
+            buf += self.crypto.decrypt()
+            while b'\r\n\r\n' in buf:
+                head, rest = buf.split(b'\r\n\r\n', 1)
+                size = re.search(rb'content-length: (\d+)', head, re.IGNORECASE)
+                size = int(size.group(1)) if size else 0
+                if len(rest) < size:
+                    break
+                body, buf = rest[:size], rest[size:]
+                if not head.startswith(b'EVENT'):
+                    self.answers.append((time.monotonic() - self.first, json.loads(body) if body else None))
+
+
 @unittest.skipUnless(HAVE_PYHAP, 'HAP-python not installed')
 class FullProgram(unittest.TestCase):
     def setUp(self):
         for patch in (mock.patch.object(fake_lmdi, 'print', lambda *a, **k: None, create=True),
                       mock.patch.object(lb.signal, 'signal'),   # main() is not in the main thread here
                       mock.patch.object(lb, 'REPLY_S', 0.5, create=True),
-                      mock.patch.object(lb, 'RETRY_S', 0.3, create=True)):
+                      mock.patch.object(lb, 'RETRY_S', 0.3, create=True),
+                      mock.patch.object(lb, 'FRESH_S', 0.2, create=True)):
             patch.start()
             self.addCleanup(patch.stop)
         lb.logging.disable(lb.logging.CRITICAL)
@@ -137,11 +200,24 @@ class FullProgram(unittest.TestCase):
     def read_status(self, load):
         """What the Home app gets when it reads the tile: 0, or an error status."""
         light = self.lights[load]
+        return self.on_loop(self.driver.async_get_characteristics(
+            [f'{light.aid}.{light.iid_manager.get_iid(light.on)}'], ('127.0.0.1', 1)))['characteristics'][0]['status']
 
-        async def read():
-            return self.driver.get_characteristics(
-                [f'{light.aid}.{light.iid_manager.get_iid(light.on)}'], ('127.0.0.1', 1))
-        return self.on_loop(read())['characteristics'][0]['status']
+    def phone(self):
+        self.assertTrue(wait_for(lambda: self.driver.http_server.server))
+        phone = Phone(self.driver)
+        self.addCleanup(phone.close)
+        return phone
+
+    def ids(self, *loads):
+        return ','.join(f'{light.aid}.{light.iid_manager.get_iid(char)}'
+                        for light in map(self.lights.get, loads) for char in (light.on, light.brightness))
+
+    def drag(self, phone, load, levels):
+        light = self.lights[load]
+        for level in levels:
+            phone.send('PUT', '/characteristics', {'characteristics': [
+                {'aid': light.aid, 'iid': light.iid_manager.get_iid(light.brightness), 'value': level}]})
 
     def shows(self, load, on, brightness=None):
         light = self.lights[load]
@@ -178,6 +254,58 @@ class FullProgram(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.read_status(1) == 0))
         self.assertIsNone(self.write(1, On=True))
         self.assertEqual(self.room.levels[1], 100)
+
+    def test_a_slider_drag_while_the_pico_is_offline(self):
+        # 2026-12-29, 19:13:57: seven changes to Living. Each waited its own turn for
+        # an answer that could not come, so the last error, and the app's next look
+        # at the tile, came after seven times REPLY_S (21 s).
+        self.start()
+        phone = self.phone()
+        self.room.keyboard('unplug')
+        self.drag(phone, 3, [97, 57, 35, 25, 28, 54, 56])
+        phone.send('GET', f'/characteristics?id={self.ids(3)}')
+        self.assertTrue(wait_for(lambda: len(phone.answers) == 8))
+        for _, body in phone.answers:
+            self.assertEqual({c['status'] for c in body['characteristics']}, {NO_RESPONSE})
+        self.assertLess(phone.answers[-1][0], 2 * lb.REPLY_S, 'only the first change waits for an answer')
+        self.assertFalse(self.lights[3].on.get_value())
+
+    def test_changes_refused_while_offline_do_not_arrive_later(self):
+        self.start()
+        self.room.keyboard('unplug')
+        self.write(1, On=True)
+        sent = []
+        real = lb.LmdiLine.send
+        with mock.patch.object(lb.LmdiLine, 'send', lambda line, data: (sent.append(data), real(line, data))):
+            self.assertEqual(self.write(1, Brightness=60), NO_RESPONSE)
+        self.assertFalse([data for data in sent if data.startswith(b'LOAD')])
+
+    def test_opening_the_home_app_notices_an_offline_pico(self):
+        # 2026-12-29, 19:12: the tiles showed the old levels, because the next
+        # poll was minutes away and nothing had been changed yet.
+        self.start()
+        self.assertTrue(wait_for(lambda: self.read_status(1) == 0))
+        phone = self.phone()
+        self.room.keyboard('unplug')
+        time.sleep(2 * lb.FRESH_S)
+        phone.send('GET', f'/characteristics?id={self.ids(1, 2, 3)}')
+        self.assertTrue(wait_for(lambda: phone.answers))
+        seconds, body = phone.answers[0]
+        self.assertEqual([c.get('status') for c in body['characteristics']], [NO_RESPONSE] * 6)
+        self.assertLess(seconds, 2 * lb.REPLY_S, 'all six values wait for one question')
+
+    def test_opening_the_home_app_asks_once_and_shows_the_levels(self):
+        self.start()
+        self.write(2, On=True, Brightness=30)
+        phone = self.phone()
+        time.sleep(2 * lb.FRESH_S)
+        self.room.commands.clear()
+        for _ in range(3):
+            phone.send('GET', f'/characteristics?id={self.ids(1, 2, 3)}')
+        self.assertTrue(wait_for(lambda: len(phone.answers) == 3))
+        for _, body in phone.answers:
+            self.assertEqual([c.get('value') for c in body['characteristics']], [False, 100, True, 30, False, 100])
+        self.assertEqual(self.room.commands, ['GETLOAD 1&2&3'])
 
     def test_the_levels_are_asked_for_again_when_the_pico_is_back(self):
         self.start()

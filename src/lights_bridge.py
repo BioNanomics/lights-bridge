@@ -25,8 +25,8 @@ reports, not just the one last sent. "R:LOAD" is only an acknowledgement
 
 The acknowledgement does show that a command arrived. While the Pico is offline
 its port stays open and swallows what is written, so a command without an
-answer counts as lost: the Home app shows "No Response", and the bridge keeps
-asking until the LMDI-100 answers again.
+answer counts as lost: the Home app gets an error, and the bridge keeps asking
+until the LMDI-100 answers again. Until then it refuses changes at once.
 
 Configuration lives in config.yaml (flat `key: value`, read by bridge_config):
 
@@ -71,6 +71,10 @@ REOPEN_S = 2.0
 # while it does not answer.
 REPLY_S = 3.0
 RETRY_S = 10.0
+
+# When the Home app reads a light and the LMDI-100 has been silent for this long,
+# ask it before answering, so that an offline Pico is not hidden until the next poll.
+FRESH_S = 10.0
 
 # HomeKit accessory id of load N is AID_BASE + N (ids 1 and 7 are reserved).
 AID_BASE = 100
@@ -201,6 +205,7 @@ class LmdiLine:
         self.target = None
         self.last = 0.0
         self.answering = True
+        self.heard_at = float('-inf')
         self.on_change = lambda: None
         self.waiting = []            # (start of the answer, Event) per request
         self.waiting_lock = threading.Lock()
@@ -260,6 +265,7 @@ class LmdiLine:
             self.on_change()
 
     def _heard(self, text):
+        self.heard_at = time.monotonic()
         words = re.sub(r'^\s*R:\s*', 'R: ', text.upper()).split()
         if words[:1] == ['R:']:
             with self.waiting_lock:
@@ -358,10 +364,37 @@ def build_driver(settings, line):
     from pyhap.accessory import Accessory, Bridge
     from pyhap.accessory_driver import AccessoryDriver
     from pyhap.const import CATEGORY_LIGHTBULB, HAP_SERVER_STATUS
-    from pyhap.delegates import ServiceDelegate
+    from pyhap.delegates import CharacteristicDelegate, ServiceDelegate
     from pyhap.errors import HapStatusError
 
     saved = Brightness(os.path.join(os.path.dirname(settings['state_file']), 'lights-brightness.json'))
+
+    class Reads(CharacteristicDelegate):
+        """The Home app's reads. The library runs them only while line.answering."""
+
+        def __init__(self):
+            self.asking = None
+
+        async def on_get(self, context):
+            if self.asking or time.monotonic() - line.heard_at > FRESH_S:
+                # One question for all the values of all the lights that are being read.
+                if not self.asking:
+                    self.asking = asyncio.ensure_future(self.ask())
+                await asyncio.shield(self.asking)
+            if not line.answering:
+                raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE)
+            return context.characteristic.get_value()
+
+        async def ask(self):
+            try:
+                await asyncio.get_running_loop().run_in_executor(
+                    None, line.request, get_command(load for _, load in settings['lights']), 'R: GETLOAD')
+            except OSError:
+                pass   # line.answering is False now, and Feedback logs it
+            finally:
+                self.asking = None
+
+    reads = Reads()
 
     class Writes(ServiceDelegate):
         """The Home app's On and Brightness writes for one light, together."""
@@ -401,6 +434,7 @@ def build_driver(settings, line):
             self.on.set_value(False, should_notify=False)
             self.brightness.set_value(self.dim, should_notify=False)
             svc.delegate = Writes(self)
+            self.on.delegate = self.brightness.delegate = reads
 
         @property
         def available(self):
@@ -421,6 +455,10 @@ def build_driver(settings, line):
             last_level, last_time = self.last_sent
             if level == last_level and time.monotonic() - last_time < REPEAT_WINDOW_S:
                 return
+            if not line.answering:
+                # Waiting for each change in turn would hold up the Home app: it gets
+                # its answers one after another, and a dragged slider sends many.
+                raise NoAnswer('no answer to the last command; is the Pico connected?')
             line.request(set_command(self.load, level), f'R: LOAD {self.load} {level}')
             self.last_sent = (level, time.monotonic())
             log.info('light %s (load %d) -> %d', self.display_name, self.load, level)
