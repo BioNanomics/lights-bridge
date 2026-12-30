@@ -73,6 +73,31 @@ class Room(fake_lmdi.FakeLmdi):
         os.write(self.fd, data)
 
 
+class Network:
+    """Stands in for the announcer (zeroconf) of the driver, and notes what it is told."""
+
+    def __init__(self, driver):
+        self.told = []   # ('withdraw' or 'announce', when)
+        self.driver = driver
+        driver.advertiser, driver.mdns_service_info, driver.advertise = self, object(), True
+
+    def note(self, what):
+        self.told.append((what, time.monotonic()))
+        return asyncio.sleep(0)
+
+    async def async_unregister_service(self, info):
+        return self.note('withdraw')
+
+    async def async_update_service(self, info):
+        return self.note('announce')
+
+    async def async_close(self):
+        pass
+
+    def words(self):
+        return [what for what, _ in self.told]
+
+
 class Phone:
     """An iPhone's connection to the bridge: real network, real encryption.
 
@@ -146,6 +171,8 @@ class FullProgram(unittest.TestCase):
                       mock.patch.object(lb, 'REPLY_S', 0.5, create=True),
                       mock.patch.object(lb, 'RETRY_S', 0.3, create=True),
                       mock.patch.object(lb, 'MISS_RETRY_S', 0.1, create=True),
+                      mock.patch.object(lb, 'AWAY_S', 0.3, create=True),
+                      mock.patch.object(lb, 'RETURN_S', 0.6, create=True),
                       mock.patch.object(lb, 'FRESH_S', 0.2, create=True)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -374,6 +401,67 @@ class FullProgram(unittest.TestCase):
         self.assertEqual(self.read_lights(phone), levels)
         self.assertFalse(phone.closed.wait(2), 'once is enough')
         self.assertFalse(select.select([pairing], [], [], 0)[0], 'an iPhone that is still pairing is left alone')
+
+    def outage(self):
+        """An outage with the Home app open. Returns the network, at the moment the app is
+        disconnected because the Pico is back."""
+        self.start(poll=1)
+        network = Network(self.driver)
+        phone = self.phone()
+        self.assertEqual(self.read_lights(phone), [False, 100] * 3)
+        self.room.keyboard('unplug')
+        self.assertTrue(phone.closed.wait(5))
+        phone = self.phone()
+        self.assertEqual(self.read_lights(phone), [NO_RESPONSE] * 6)
+        self.assertEqual(network.told, [], 'losing the Pico needs no announcement')
+        self.room.keyboard('plug')
+        self.assertTrue(phone.closed.wait(5))
+        return network
+
+    def test_the_bridge_leaves_the_network_and_comes_back_when_the_pico_is_back(self):
+        # 2026-12-30, 16:57:33: only disconnected, the iPhone stayed away for 6 minutes.
+        network = self.outage()
+        self.assertEqual(network.words(), ['withdraw'], 'withdrawn first, as at a restart')
+        version = self.driver.state.config_version
+        self.assertTrue(wait_for(lambda: network.words() == ['withdraw', 'announce'], 2))
+        self.assertGreaterEqual(network.told[1][1] - network.told[0][1], lb.AWAY_S)
+        self.assertEqual(self.read_lights(self.phone()), [False, 100] * 3)
+        time.sleep(3 * (lb.RETURN_S + lb.AWAY_S))
+        self.assertEqual(network.words(), ['withdraw', 'announce'], 'the app is back: once is enough')
+        self.assertEqual(self.driver.state.config_version, version)
+
+    def test_it_is_announced_again_a_few_times_while_the_home_app_stays_away(self):
+        network = self.outage()
+        light = self.lights[1]            # another device reads: that is not the iPhone
+        self.on_loop(self.driver.async_get_characteristics(
+            [f'{light.aid}.{light.iid_manager.get_iid(light.on)}'], ('10.0.0.9', 1)))
+        self.assertTrue(wait_for(lambda: len(network.told) == 2 * lb.ANNOUNCES))
+        time.sleep(2 * (lb.RETURN_S + lb.AWAY_S))
+        self.assertEqual(network.words(), ['withdraw', 'announce'] * lb.ANNOUNCES)
+
+    def test_a_bridge_that_stops_while_withdrawn_is_not_announced(self):
+        network = self.outage()
+        self.stop()
+        self.assertNotIn('announce', network.words())
+
+    def test_the_log_says_who_read_the_lights_and_what_they_got(self):
+        self.start()
+        self.room.keyboard('switch 2 26')
+        self.assertTrue(self.shows(2, True, 26))
+        phone = self.phone()
+        lb.logging.disable(lb.logging.NOTSET)
+        with self.assertLogs('lights_bridge') as log:
+            self.read_lights(phone)
+            time.sleep(0.3)
+            self.room.keyboard('unplug')
+            time.sleep(lb.FRESH_S)
+            self.read_lights(phone)
+            time.sleep(0.3)
+        lb.logging.disable(lb.logging.CRITICAL)
+        host = phone.sock.getsockname()[0]
+        reads = [r.getMessage() for r in log.records if ' read ' in r.getMessage()]
+        self.assertEqual(reads, [f'{host} read the lights: Kitchen 0, Kitchen Island 26, Living 0',
+                                 f'{host} read the lights: error, No Response (Kitchen, Kitchen Island, Living)'])
 
     def test_a_short_break_is_not_an_outage(self):
         answered = []

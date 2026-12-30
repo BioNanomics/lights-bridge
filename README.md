@@ -218,7 +218,12 @@ light as it was.
 An open Home app shows **No Response**, and stops showing it, only after it has read the
 lights itself: HomeKit cannot push an error, and pushing the levels does not clear one.
 So when the Pico is lost, and when it is back, the bridge closes the Home apps'
-connections once. They connect again by themselves and read the lights.
+connections. They connect again by themselves and read the lights. When the Pico is back the
+bridge also leaves the network for 2 seconds and announces itself again, as a restart does,
+because an iPhone that was only disconnected stayed away for minutes. If an app has not read
+the levels 20 seconds later, it does so again, at most four times in all. The pairing and
+HomeKit's config number do not change. The log says who read the lights and what they got:
+`sudo journalctl -u lights-bridge.service | grep "read the lights"`.
 
 The bridge holds the port open to read these, and opens it again when PtyServer
 restarts (the port then points to a new pty) or the board comes back. Nothing
@@ -324,10 +329,13 @@ On 2026-12-30:
 | `73cbbdc`: unplugged at about 15:20, Home app left open | **Failed.** The bridge noticed at 15:23:57, but at 15:25:40 the tiles still showed the old levels. 16 changes made in the app got an error, which it did not show |
 | `73cbbdc`: Home app closed and opened again, still unplugged | All three tiles showed **No Response** |
 | `73cbbdc`: plugged in again at about 15:30:50, Home app left open | **Failed.** The bridge sent the levels at 15:30:54 and the iPhone received them, but at 15:32 the tiles still showed **No Response** |
+| `a075c8d`: unplugged at about 16:40 and again at 16:54, Home app left open | All tiles changed to **No Response** by themselves. The iPhone was back 16 seconds and 0.14 seconds after it was disconnected |
+| `a075c8d`: plugged in again, bridge ready at 16:44:56 and 16:57:33, Home app left open | **Failed**, twice. The iPhone was disconnected but came back only after 4 and 6 minutes, so the tiles still showed **No Response** |
 
-`73cbbdc` sent the levels to the open app when the Pico was back. That did not help, so it is
-replaced: the bridge now makes the app connect and read again, both when the Pico is lost and
-when it is back. Whether that updates the tiles of an open app is not tested on an iPhone yet.
+`73cbbdc` sent the levels to the open app when the Pico was back, which did not help. `a075c8d` made the
+app connect and read again: that works when the Pico is lost, not when it is back. The bridge now also
+announces itself again when the Pico is back. Whether that brings an open app back is not tested on an
+iPhone yet.
 
 In the failed test of 2026-12-29 the bridge logged an error for each of the 17 changes, but one after another,
 3 seconds each. In a replay on a computer the seventh error of a drag came after 21 seconds, and
@@ -335,8 +343,8 @@ the app's next look at the tile had to wait for it too. Now all of them come aft
 opening the app checks the connection. Opening the app was retested at 19:28; the bridge noticed the
 outage from the app's own reading, not from the 5-minute poll.
 
-**Not tested on the real lights yet:** an open Home app showing **No Response** after the Pico
-is lost, and the levels after it is back, without being touched; dragging a slider while the Pico is unplugged, with the fix
+**Not tested on the real lights yet:** an open Home app showing the levels after the Pico is
+back, without being touched; dragging a slider while the Pico is unplugged, with the fix
 (what the iPhone shows after an error is up to the Home app); the quicker answer to an iPhone that
 reconnects while the lights are offline, added after the retest; changes at the wall for loads 1 and 2, the LMDI-100
 losing its power, and a light coming back on at its last brightness after a restart. The automatic

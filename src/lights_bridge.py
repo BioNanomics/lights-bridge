@@ -30,7 +30,8 @@ until the LMDI-100 answers again. Until then it refuses changes at once.
 
 An open Home app shows "No Response", and stops showing it, only after it has read
 the lights itself. So when the Pico is lost, and when it is back, the bridge closes
-the Home apps' connections: they connect again and read.
+the Home apps' connections: they connect again and read. When it is back, the bridge
+also leaves the network for a moment and announces itself again, as at a restart.
 
 Configuration lives in config.yaml (flat `key: value`, read by bridge_config):
 
@@ -81,6 +82,13 @@ RETRY_S = 10.0
 # poll every 30 s an open Home app hears of it after 50 s at most.
 MISSES = 3
 MISS_RETRY_S = 5.0
+
+# When the Pico is back, the bridge leaves the network for AWAY_S. Apple devices notice
+# only a break of more than a second (measured on a Mac: 0.5 s is not seen, 1.5 s is).
+# If an app has not read the lights RETURN_S later, again, ANNOUNCES times in all.
+AWAY_S = 2.0
+RETURN_S = 20.0
+ANNOUNCES = 4
 
 # When the Home app reads a light and the LMDI-100 has been silent for this long,
 # ask it before answering, so that an offline Pico is not hidden until the next poll.
@@ -373,7 +381,7 @@ class Brightness:
             log.warning('could not save the brightness of the lights to %s: %s', self.path, e)
 
 
-def build_driver(settings, line):
+def build_driver(settings, line, apps=None):
     """Make the HAP-python driver with one bridge and a light per load."""
     from pyhap.accessory import Accessory, Bridge
     from pyhap.accessory_driver import AccessoryDriver
@@ -381,6 +389,7 @@ def build_driver(settings, line):
     from pyhap.delegates import CharacteristicDelegate, ServiceDelegate
     from pyhap.errors import HapStatusError
 
+    apps = apps or HomeApps()
     saved = Brightness(os.path.join(os.path.dirname(settings['state_file']), 'lights-brightness.json'))
 
     class Reads(CharacteristicDelegate):
@@ -395,6 +404,7 @@ def build_driver(settings, line):
                 if not self.asking:
                     self.asking = asyncio.ensure_future(self.ask())
                 await asyncio.shield(self.asking)
+            apps.read(context.client_addr, context.characteristic.broker, line.answering)
             if not line.answering:
                 raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE)
             return context.characteristic.get_value()
@@ -489,6 +499,7 @@ def build_driver(settings, line):
                 self.on.set_value(level > 0)
 
     driver = AccessoryDriver(port=settings['hap_port'], persist_file=settings['state_file'])
+    apps.driver = driver
     bridge = Bridge(driver, 'Lights')
     bridge.set_info_service(manufacturer='BioNanomics', model='Lights bridge')
     lights = []
@@ -500,29 +511,104 @@ def build_driver(settings, line):
     return driver, lights
 
 
-def reconnect_home_apps(driver):
-    """Close the Home apps' connections, so that they connect again and read the lights.
+class HomeApps:
+    """The Home apps: logs their reads, and makes them read again when it matters.
 
     HomeKit cannot push "No Response", and pushing a level does not clear it: on
-    2026-12-30 an open app received the levels and still showed it. Reading does both.
-    A connection without encryption yet is left alone: it may be an iPhone pairing.
+    2026-12-30 an open app received the levels and still showed it. Reading does both, and
+    an app that is disconnected connects again and reads.
+
+    When the Pico was lost that was enough. When it was back, the iPhone stayed away for
+    minutes. At a restart it always found the bridge again, so the bridge does then what a
+    restart does: it leaves the network and announces itself again. The config number stays
+    the same, as at a restart: raising it would rewrite the pairing file for every outage.
+
+    Everything here runs on the HomeKit event loop.
     """
-    apps = [c for c in list(driver.http_server.connections.values()) if c.hap_crypto]
-    for connection in apps:
-        connection.close()
-    log.info('closed %d Home app connection(s), so that they read the lights again', len(apps))
+
+    def __init__(self):
+        self.driver = None    # build_driver sets it
+        self.reads = {}       # (host, got levels) -> {light name: level}, not logged yet
+        self.missing = set()  # hosts that were disconnected or got an error, and no levels since
+        self.round = 0
+        self.lock = asyncio.Lock()
+        self.task = None      # keeps the running bring_back alive
+
+    def read(self, client_addr, light, ok):
+        """An app read a value of a light, and got it (ok) or an error."""
+        host = client_addr[0] if client_addr else 'unknown'
+        (self.missing.discard if ok else self.missing.add)(host)
+        if (host, ok) not in self.reads:   # one line for all the values of all the lights
+            self.reads[host, ok] = {}
+            asyncio.get_running_loop().call_later(0.1, self.log_reads, host, ok)
+        self.reads[host, ok][light.display_name] = light.brightness.get_value() if light.on.get_value() else 0
+
+    def log_reads(self, host, ok):
+        lights = self.reads.pop((host, ok))
+        if ok:
+            log.info('%s read the lights: %s', host, ', '.join(f'{name} {level}' for name, level in lights.items()))
+        else:
+            log.info('%s read the lights: error, No Response (%s)', host, ', '.join(lights))
+
+    def disconnect(self, hosts=None):
+        """Close the connections of these hosts (None: of all).
+
+        One without encryption yet is left alone: it may be an iPhone pairing.
+        """
+        apps = [c for c in list(self.driver.http_server.connections.values())
+                if c.hap_crypto and (hosts is None or c.peername[0] in hosts)]
+        for connection in apps:
+            self.missing.add(connection.peername[0])
+            connection.close()
+        log.info('closed %d Home app connection(s), so that they read the lights again: %s',
+                 len(apps), ', '.join(sorted({c.peername[0] for c in apps})) or 'nobody was connected')
+
+    def pico_lost(self):
+        self.round += 1   # ends bring_back
+        self.disconnect()
+
+    def pico_back(self):
+        self.round += 1
+        self.task = asyncio.ensure_future(self.bring_back(self.round))
+
+    async def bring_back(self, this_round):
+        for n in range(1, ANNOUNCES + 1):
+            await self.announce_again(None if n == 1 else set(self.missing))
+            log.info('announced the bridge on the network again (%d of at most %d)', n, ANNOUNCES)
+            await asyncio.sleep(RETURN_S)
+            if self.round != this_round or self.driver.stop_event.is_set():
+                return
+            if not self.missing:
+                return
+        log.warning('did not come back to read the lights: %s', ', '.join(sorted(self.missing)))
+        self.missing.clear()
+
+    async def announce_again(self, hosts):
+        driver = self.driver
+        async with self.lock:
+            if not driver.advertise or driver.advertiser is None:
+                self.disconnect(hosts)
+                return
+            try:
+                await (await driver.advertiser.async_unregister_service(driver.mdns_service_info))
+                self.disconnect(hosts)
+                await asyncio.sleep(AWAY_S)
+            finally:
+                # Whatever happened, do not stay invisible, unless the program is stopping.
+                if not driver.stop_event.is_set():
+                    await (await driver.advertiser.async_update_service(driver.mdns_service_info))
 
 
 class Feedback:
     """Turns what the LMDI-100 says into what the Home app shows."""
 
-    def __init__(self, settings, line, lights, call=lambda fn, *a: fn(*a), reconnect=lambda: None):
+    def __init__(self, settings, line, lights, call=lambda fn, *a: fn(*a), apps=None):
         self.loads = [load for _, load in settings['lights']]
         self.line = line
         self.by_load = {light.load: light for light in lights}
         self.call = call   # runs fn(*args) on the HomeKit event loop
         self.wake = threading.Event()   # set: ask_loop asks now
-        self.reconnect = reconnect      # makes the Home apps read the lights again
+        self.apps = apps                # told when the Pico is lost and when it is back
         self.lost = False
         self.misses = 0                 # asks without an answer, in a row
         self.losses_seen = line.losses
@@ -537,7 +623,8 @@ class Feedback:
             self.misses += 1
             if self.misses == MISSES:
                 self.line.lost()   # before they read again
-                self.call(self.reconnect)
+                if self.apps:
+                    self.call(self.apps.pico_lost)
             if self.line.answering:
                 log.info('missed answer %d of %d: %s', self.misses, MISSES, e)
             elif not self.lost:   # said once, not at every try
@@ -551,7 +638,8 @@ class Feedback:
         if self.losses_seen != self.line.losses:
             # Some app was told "No Response", perhaps after one missed answer only.
             self.losses_seen = self.line.losses
-            self.call(self.reconnect)
+            if self.apps:
+                self.call(self.apps.pico_back)
         return True
 
     def ask_loop(self, poll_s, stop):
@@ -607,10 +695,11 @@ def main(argv=None):
         print(settings['port'])
         return 0
     line = LmdiLine(settings['port'])
-    driver, lights = build_driver(settings, line)
+    apps = HomeApps()
+    driver, lights = build_driver(settings, line, apps)
     feedback = Feedback(settings, line, lights,
                         call=lambda fn, *a: driver.loop.call_soon_threadsafe(fn, *a),
-                        reconnect=lambda: reconnect_home_apps(driver))
+                        apps=apps)
     line.on_line = feedback.on_line
     line.on_connect = line.on_change = feedback.wake.set
     log.info('bridge for %d light(s) on %s, HomeKit port %d', len(settings['lights']),
