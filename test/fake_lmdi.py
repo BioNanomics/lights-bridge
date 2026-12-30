@@ -18,6 +18,8 @@ While it runs, type a line to play the room:
     switch 1 70    someone sets load 1 to 70% at the wall (sends S:LOAD 1 70)
     broken 2       load 2 can no longer be read (GETLOAD answers 255)
     online         the LMDI-100 restarts (sends S:ONLINE, forgets STATUS LOAD)
+    unplug         the Pico goes offline: the port stays, commands are lost
+    plug           the Pico is back
     levels         show every load's level
     quit
 
@@ -40,9 +42,12 @@ class FakeLmdi:
         self.fd = fd
         self.levels = {n: 0 for n in loads}
         self.subscribed = False
+        self.plugged = True
         self.buf = b''
 
     def say(self, text):
+        if not self.plugged:
+            return
         os.write(self.fd, text.encode('ascii') + b'\r\n')
         print(f'  LMDI -> {text}')
 
@@ -96,6 +101,8 @@ class FakeLmdi:
             self.say(f'R:ERROR {line}')
 
     def feed(self, data):
+        if not self.plugged:   # PtyServer keeps the port and drops the bytes
+            return
         self.buf += data
         parts = re.split(rb'[\r\n\x00]', self.buf)
         self.buf = parts.pop()
@@ -121,12 +128,16 @@ class FakeLmdi:
         elif words[0] == 'online':
             self.subscribed = False
             self.say('S:ONLINE')
+        elif words[0] in ('unplug', 'plug'):
+            self.plugged = words[0] == 'plug'
+            self.buf = b''
+            print(f'  the Pico is {"back" if self.plugged else "offline"}')
         elif words[0] == 'levels':
             for n, level in self.levels.items():
                 print(f'  load {n}: {level}')
             print(f'  subscribed to STATUS LOAD: {self.subscribed}')
         else:
-            print('  ? try: switch <load> <0-100> | broken <load> | online | levels | quit')
+            print('  ? try: switch <load> <0-100> | broken <load> | online | unplug | plug | levels | quit')
         return True
 
 

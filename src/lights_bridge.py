@@ -23,6 +23,11 @@ status message is lost), and shows in the Home app the level the LMDI-100
 reports, not just the one last sent. "R:LOAD" is only an acknowledgement
 (the manual says so), so it is not taken as the level.
 
+The acknowledgement does show that a command arrived. While the Pico is offline
+its port stays open and swallows what is written, so a command without an
+answer counts as lost: the Home app shows "No Response", and the bridge keeps
+asking until the LMDI-100 answers again.
+
 Configuration lives in config.yaml (flat `key: value`, read by bridge_config):
 
     Port: /opt/remote-serial-pico/ports/Lights_pico   # the serial port
@@ -36,6 +41,7 @@ The first start prints the setup code to type into the Home app.
 """
 import argparse
 import asyncio
+import json
 import logging
 import os
 import re
@@ -59,6 +65,12 @@ REPEAT_WINDOW_S = 1.0
 
 # How long to wait before opening the port again after it went away.
 REOPEN_S = 2.0
+
+# How long the LMDI-100 gets to answer a command (it takes well under a second;
+# the Home app itself gives up after about 10), and how often to ask again
+# while it does not answer.
+REPLY_S = 3.0
+RETRY_S = 10.0
 
 # HomeKit accessory id of load N is AID_BASE + N (ids 1 and 7 are reserved).
 AID_BASE = 100
@@ -116,6 +128,13 @@ def parse_line(line):
     return None
 
 
+def whole_number(cfg, key, default, low, high):
+    value = cfg.get(key, default)
+    if isinstance(value, bool) or not str(value).isdigit() or not low <= int(value) <= high:
+        raise ValueError(f'{key}: must be a whole number from {low} to {high}, got {value!r}')
+    return int(value)
+
+
 def bridge_settings(cfg):
     """Pull the bridge's settings out of a parsed config.yaml.
 
@@ -146,10 +165,14 @@ def bridge_settings(cfg):
     return {
         'port': str(port),
         'lights': lights,
-        'hap_port': int(cfg.get('HomeKitPort', 51827)),
+        'hap_port': whole_number(cfg, 'HomeKitPort', 51827, 1, 65535),
         'state_file': state_file,
-        'poll_s': max(0, int(cfg.get('PollSeconds', 300))),
+        'poll_s': whole_number(cfg, 'PollSeconds', 300, 0, 86400),
     }
+
+
+class NoAnswer(OSError):
+    """A command was written, but the LMDI-100 did not answer it."""
 
 
 class LmdiLine:
@@ -159,6 +182,10 @@ class LmdiLine:
     LMDI-100 sends and hands each line to on_line; it opens the port again
     whenever it goes away or the symlink moves to a new pty (PtyServer
     restarted), and calls on_connect after every open.
+
+    request() is send() that also waits for the answer. `answering` says whether
+    the LMDI-100 can be reached, as far as the last command showed; on_change is
+    called when it was lost, and when it is heard again.
     """
 
     def __init__(self, path, on_line=lambda line: None, on_connect=lambda: None,
@@ -173,6 +200,10 @@ class LmdiLine:
         self.fd = None
         self.target = None
         self.last = 0.0
+        self.answering = True
+        self.on_change = lambda: None
+        self.waiting = []            # (start of the answer, Event) per request
+        self.waiting_lock = threading.Lock()
 
     def _open(self):
         with self.lock:
@@ -203,6 +234,46 @@ class LmdiLine:
                 raise
             self.last = time.monotonic()
 
+    def request(self, data, answer):
+        """Send a command and wait for the line that starts with `answer`.
+
+        Raises OSError when the port cannot be written, or NoAnswer.
+        """
+        waiter = (answer.upper().split(), threading.Event())
+        with self.waiting_lock:
+            self.waiting.append(waiter)
+        try:
+            self.send(data)
+            if not waiter[1].wait(REPLY_S):
+                raise NoAnswer(f'no answer to {data.decode("ascii").strip()!r}; is the Pico connected?')
+        except OSError:
+            self._lost()
+            raise
+        finally:
+            with self.waiting_lock:
+                if waiter in self.waiting:
+                    self.waiting.remove(waiter)
+
+    def _lost(self):
+        if self.answering:
+            self.answering = False
+            self.on_change()
+
+    def _heard(self, text):
+        words = re.sub(r'^\s*R:\s*', 'R: ', text.upper()).split()
+        if words[:1] == ['R:']:
+            with self.waiting_lock:
+                for waiter in self.waiting:
+                    if words[:len(waiter[0])] == waiter[0]:
+                        self.waiting.remove(waiter)
+                        waiter[1].set()
+                        break
+        if not self.answering:
+            if words[:1] == ['R:']:
+                self.answering = True
+            if words[:2] not in (['R:', 'GETLOAD'], ['R:', 'STATUS']):
+                self.on_change()   # heard before it was asked: ask now
+
     def _moved(self):
         return os.path.realpath(self.path) != self.target
 
@@ -217,6 +288,7 @@ class LmdiLine:
                 except OSError as e:
                     log.debug('port %s not ready: %s', self.path, e)
                     self.close()
+                    self._lost()
                     stop.wait(self.reopen_s)
                     continue
             fd = self.fd
@@ -243,9 +315,42 @@ class LmdiLine:
             *lines, buf = re.split(rb'[\r\n\x00]', buf)
             for raw in lines:
                 if raw.strip():
-                    self.on_line(raw.decode('ascii', 'replace'))
+                    text = raw.decode('ascii', 'replace')
+                    self._heard(text)
+                    self.on_line(text)
             if len(buf) > 4096:   # no line end in sight: not the LMDI-100 talking
                 buf = b''
+
+
+class Brightness:
+    """The brightness each light had when it went off, kept across restarts.
+
+    The LMDI-100 reports 0 for a light that is off, so it cannot tell.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        try:
+            with open(path) as f:
+                self.levels = {k: v for k, v in json.load(f).items()
+                               if type(v) is int and 1 <= v <= 100}
+        except (OSError, ValueError, AttributeError):
+            self.levels = {}
+
+    def get(self, load):
+        return self.levels.get(str(load), 100)
+
+    def set(self, load, level):
+        if self.levels.get(str(load)) == level:
+            return
+        self.levels[str(load)] = level
+        tmp = self.path + '.tmp'
+        try:
+            with open(tmp, 'w') as f:
+                json.dump(self.levels, f)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            log.warning('could not save the brightness of the lights to %s: %s', self.path, e)
 
 
 def build_driver(settings, line):
@@ -255,6 +360,8 @@ def build_driver(settings, line):
     from pyhap.const import CATEGORY_LIGHTBULB, HAP_SERVER_STATUS
     from pyhap.delegates import ServiceDelegate
     from pyhap.errors import HapStatusError
+
+    saved = Brightness(os.path.join(os.path.dirname(settings['state_file']), 'lights-brightness.json'))
 
     class Writes(ServiceDelegate):
         """The Home app's On and Brightness writes for one light, together."""
@@ -270,7 +377,7 @@ def build_driver(settings, line):
             try:
                 await asyncio.get_running_loop().run_in_executor(None, self.light.send, level)
             except OSError as e:
-                log.error('light %s (load %d): could not reach the board at %s: %s',
+                log.error('light %s (load %d): could not reach the LMDI-100 at %s: %s',
                           self.light.display_name, self.light.load, line.path, e)
                 # The write is undone, and the Home app shows the light as not responding.
                 raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE) from e
@@ -284,7 +391,7 @@ def build_driver(settings, line):
             # light's room and settings when the list in config.yaml changes.
             super().__init__(driver, name, aid=AID_BASE + load)
             self.load = load
-            self.dim = 100            # the level On goes back to
+            self.dim = saved.get(load)   # the level On goes back to
             self.last_sent = (None, 0.0)
             self.set_info_service(manufacturer='Wattstopper (DLM)', model='LMDI-100 load',
                                   serial_number=f'load-{load}')
@@ -292,8 +399,13 @@ def build_driver(settings, line):
             self.on = svc.configure_char('On')
             self.brightness = svc.configure_char('Brightness')
             self.on.set_value(False, should_notify=False)
-            self.brightness.set_value(100, should_notify=False)
+            self.brightness.set_value(self.dim, should_notify=False)
             svc.delegate = Writes(self)
+
+        @property
+        def available(self):
+            """False makes the Home app show "No Response" when it reads the light."""
+            return line.answering
 
         def level_for(self, values):
             """The level to send for one Home app write (None: nothing to send)."""
@@ -309,7 +421,7 @@ def build_driver(settings, line):
             last_level, last_time = self.last_sent
             if level == last_level and time.monotonic() - last_time < REPEAT_WINDOW_S:
                 return
-            line.send(set_command(self.load, level))
+            line.request(set_command(self.load, level), f'R: LOAD {self.load} {level}')
             self.last_sent = (level, time.monotonic())
             log.info('light %s (load %d) -> %d', self.display_name, self.load, level)
 
@@ -319,6 +431,8 @@ def build_driver(settings, line):
                 self.dim = level
                 if self.brightness.get_value() != level:
                     self.brightness.set_value(level)
+            else:
+                saved.set(self.load, self.dim)
             if self.on.get_value() != (level > 0):
                 self.on.set_value(level > 0)
 
@@ -342,14 +456,37 @@ class Feedback:
         self.line = line
         self.by_load = {light.load: light for light in lights}
         self.call = call   # runs fn(*args) on the HomeKit event loop
+        self.wake = threading.Event()   # set: ask_loop asks now
+        self.lost = False
 
-    def ask(self):
-        """Subscribe to load status and ask for every level."""
+    def ask(self, subscribe=True):
+        """Ask for every level, and subscribe to load status. True: answered."""
         try:
-            self.line.send(SUBSCRIBE)
-            self.line.send(get_command(self.loads))
+            if subscribe:
+                self.line.request(SUBSCRIBE, 'R: STATUS')
+            self.line.request(get_command(self.loads), 'R: GETLOAD')
         except OSError as e:
-            log.warning('could not ask the lights for their levels: %s', e)
+            if not self.lost:   # said once, not at every try
+                log.warning('the lights cannot be reached, trying every %g s: %s', RETRY_S, e)
+            self.lost = True
+            return False
+        if self.lost:
+            log.info('the lights can be reached again')
+        self.lost = False
+        return True
+
+    def ask_loop(self, poll_s, stop):
+        """Ask when woken (the port opened, the LMDI-100 restarted, was lost or
+        is back), every poll_s seconds (0: never), and every RETRY_S while there
+        is no answer. Runs in its own thread: the reader must stay free to read.
+        """
+        answered = False
+        while True:
+            woken = self.wake.wait((poll_s or None) if answered else RETRY_S)
+            if stop.is_set():
+                return
+            self.wake.clear()
+            answered = self.ask(subscribe=woken or not answered)
 
     def on_line(self, text):
         said = parse_line(text)
@@ -358,7 +495,7 @@ class Feedback:
             return
         if said[0] == 'online':
             log.info('the LMDI-100 has restarted; subscribing again')
-            threading.Thread(target=self.ask, daemon=True).start()
+            self.wake.set()
             return
         _, load, level = said
         light = self.by_load.get(load)
@@ -371,14 +508,6 @@ class Feedback:
             log.warning('light %s (load %d): level %d out of range, ignored', light.display_name, load, level)
             return
         self.call(light.show, level)
-
-
-def poll_loop(feedback, period_s, stop):
-    while period_s and not stop.wait(period_s):
-        try:
-            feedback.line.send(get_command(feedback.loads))
-        except OSError as e:
-            log.warning('level poll skipped: %s', e)
 
 
 def main(argv=None):
@@ -401,7 +530,7 @@ def main(argv=None):
     feedback = Feedback(settings, line, lights,
                         call=lambda fn, *a: driver.loop.call_soon_threadsafe(fn, *a))
     line.on_line = feedback.on_line
-    line.on_connect = lambda: threading.Thread(target=feedback.ask, daemon=True).start()
+    line.on_connect = line.on_change = feedback.wake.set
     log.info('bridge for %d light(s) on %s, HomeKit port %d', len(settings['lights']),
              settings['port'], settings['hap_port'])
     if not driver.state.paired:
@@ -409,10 +538,11 @@ def main(argv=None):
                  'setup code %s', driver.state.pincode.decode())
     stop = threading.Event()
     threading.Thread(target=line.run, args=(stop,), daemon=True).start()
-    threading.Thread(target=poll_loop, args=(feedback, settings['poll_s'], stop), daemon=True).start()
+    threading.Thread(target=feedback.ask_loop, args=(settings['poll_s'], stop), daemon=True).start()
     signal.signal(signal.SIGTERM, driver.signal_handler)
     driver.start()
     stop.set()
+    feedback.wake.set()
     line.close()
     return 0
 
