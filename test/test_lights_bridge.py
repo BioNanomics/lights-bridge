@@ -283,6 +283,34 @@ class Line(unittest.TestCase):
                 os.close(m2)
                 os.close(s2)
 
+    def test_a_change_waits_for_the_end_of_a_level_report(self):
+        master, slave = os.openpty()
+        tty.setraw(slave)
+        line = lb.LmdiLine(os.ttyname(slave), gap_s=0)
+        self.addCleanup(lambda: (line.close(), os.close(master), os.close(slave)))
+        line.send(lb.get_command([1, 3]))
+        line._heard('S:LOAD 3 58')       # late, about an earlier LOAD: not part of the report
+        for text in ('R:GETLOAD 1 51', 'R:GETLOAD 3 58', 'S:LOAD 1 51'):
+            line._heard(text)
+        os.read(master, 100)
+        change = threading.Thread(target=line.send, args=(lb.set_command(3, 0),), daemon=True)
+        change.start()
+        self.assertFalse(select.select([master], [], [], 0.2)[0], 'load 3 is still to be reported')
+        line._heard('S:LOAD 3 58')
+        change.join(1)
+        self.assertEqual(os.read(master, 100), b'LOAD 3 0\r')
+
+    def test_a_change_does_not_wait_for_ever_for_a_report(self):
+        master, slave = os.openpty()
+        tty.setraw(slave)
+        line = lb.LmdiLine(os.ttyname(slave), gap_s=0)
+        self.addCleanup(lambda: (line.close(), os.close(master), os.close(slave)))
+        with mock.patch.object(lb, 'REPORT_S', 0.2):
+            line.send(lb.get_command([1]))
+            started = time.monotonic()
+            line.send(lb.set_command(1, 0))
+        self.assertLess(time.monotonic() - started, 1)
+
     def test_a_board_that_is_not_there_yet_is_waited_for(self):
         with tempfile.TemporaryDirectory() as d:
             link = os.path.join(d, 'Lights_pico')
@@ -300,12 +328,19 @@ class Line(unittest.TestCase):
 @unittest.skipUnless(HAVE_PYHAP, 'HAP-python not installed')
 class HomeKit(unittest.TestCase):
     def answer(self):
-        """The LMDI-100: acknowledges every command, and keeps them in self.got."""
+        """The LMDI-100: does every LOAD and reports it, and keeps them in self.got."""
+        levels = {}
         while not self.stop.is_set():
             if select.select([self.master], [], [], 0.02)[0]:
                 data = os.read(self.master, 4096)
-                self.got += data
-                os.write(self.master, b''.join(b'R:' + c + b'\r\n' for c in data.split(b'\r') if c))
+                for c in data.split(b'\r')[:-1]:
+                    verb, load, *level = c.split()
+                    if verb == b'LOAD':
+                        self.got += c + b'\r'
+                        levels[load] = level[0]
+                        os.write(self.master, b'R:%s\r\nS:%s\r\n' % (c, c))
+                    else:
+                        os.write(self.master, b'R:GETLOAD %s %s\r\n' % (load, levels[load]))
 
     def sent(self):
         out, self.got = self.got, b''

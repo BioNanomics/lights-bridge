@@ -45,6 +45,7 @@ class Room(fake_lmdi.FakeLmdi):
         super().__init__(None, [1, 2, 3])
         self.link = link
         self.commands = []
+        self.deaf = 0        # how many LOADs to acknowledge without doing them
         self.open()
 
     def open(self):
@@ -62,11 +63,16 @@ class Room(fake_lmdi.FakeLmdi):
 
     def serve(self):
         while not self.stopping:
-            if select.select([self.fd], [], [], 0.02)[0]:
+            self.tick()
+            if select.select([self.fd], [], [], 0.01)[0]:
                 self.feed(os.read(self.fd, 1024))
 
     def command(self, line):
         self.commands.append(line)
+        if self.deaf and line.startswith('LOAD '):
+            self.deaf -= 1
+            self.say(f'R:{line}')
+            return
         super().command(line)
 
     def raw(self, data):
@@ -169,6 +175,9 @@ class FullProgram(unittest.TestCase):
         for patch in (mock.patch.object(fake_lmdi, 'print', lambda *a, **k: None, create=True),
                       mock.patch.object(lb.signal, 'signal'),   # main() is not in the main thread here
                       mock.patch.object(lb, 'REPLY_S', 0.5, create=True),
+                      mock.patch.object(lb, 'REPORT_S', 0.5, create=True),
+                      mock.patch.object(lb, 'CONFIRM_S', 0.4, create=True),
+                      mock.patch.object(lb, 'SAME_S', 0.05, create=True),
                       mock.patch.object(lb, 'RETRY_S', 0.3, create=True),
                       mock.patch.object(lb, 'MISS_RETRY_S', 0.1, create=True),
                       mock.patch.object(lb, 'AWAY_S', 0.3, create=True),
@@ -309,6 +318,111 @@ class FullProgram(unittest.TestCase):
                     self.assertEqual(self.room.levels[load], 40)
                     self.assertTrue(self.shows(load, True, 40))
 
+    def test_a_tap_while_the_levels_are_being_reported_is_not_lost(self):
+        # 2026-12-30, 18:46:03: the iPhone connected, the bridge asked for all levels, and a
+        # tap came before they were all reported. It was acknowledged and had no effect.
+        self.start()
+        phone = self.phone()
+        for load in (1, 2, 3):
+            for off in (0, False):
+                with self.subTest(load=load, off=off):
+                    self.assertIsNone(self.tell(phone, (load, 'Brightness', 58)))
+                    time.sleep(lb.FRESH_S + 0.1)        # silent for so long that a read asks
+                    self.room.commands.clear()
+                    phone.send('GET', f'/characteristics?id={self.ids(1, 2, 3)}')
+                    self.assertTrue(wait_for(lambda: self.room.reports, 2), 'the report has begun')
+                    before = len(phone.answers)
+                    self.tell(phone, (load, 'On', off))
+                    self.assertTrue(wait_for(lambda: len(phone.answers) > before))
+                    self.assertTrue(wait_for(lambda: not self.room.reports))
+                    self.assertEqual(self.room.levels[load], 0, 'the light is off')
+                    self.assertEqual(self.loads_sent(), [f'LOAD {load} 0'], 'sent once, after the report')
+                    self.assertTrue(self.shows(load, False, 58))
+
+    def test_an_acknowledged_change_without_effect_is_sent_once_more(self):
+        self.start()
+        phone = self.phone()
+        self.tell(phone, (3, 'Brightness', 58))
+        self.loads_sent()
+        self.room.deaf = 1
+        self.assertIsNone(self.tell(phone, (3, 'On', 0)))
+        self.assertEqual(self.room.levels[3], 0)
+        self.assertEqual(self.loads_sent(), ['LOAD 3 0', 'LOAD 3 0'])
+
+    def test_a_change_that_does_not_happen_is_an_error_not_done(self):
+        self.start()
+        phone = self.phone()
+        self.tell(phone, (3, 'Brightness', 58))
+        self.loads_sent()
+        self.room.deaf = 9
+        self.assertEqual(self.tell(phone, (3, 'On', 0)), [NO_RESPONSE])
+        self.assertEqual(self.loads_sent(), ['LOAD 3 0', 'LOAD 3 0'], 'twice, not for ever')
+        self.assertTrue(self.shows(3, True, 58), 'the tile shows what the light does')
+        self.room.deaf = 0
+        self.assertIsNone(self.tell(phone, (3, 'On', 0)), 'the lights are not taken for lost')
+
+    def test_a_newer_change_is_not_undone_by_sending_an_older_one_again(self):
+        self.start()
+        phone, other = self.phone(), self.phone()
+        self.tell(phone, (3, 'Brightness', 58))
+        self.loads_sent()
+        self.room.deaf = 1
+        light = self.lights[3]
+        before = len(phone.answers)
+        phone.send('PUT', '/characteristics', {'characteristics': [
+            {'aid': light.aid, 'iid': light.iid_manager.get_iid(light.on), 'value': 0}]})
+        self.assertTrue(wait_for(lambda: self.room.deaf == 0))
+        self.assertIsNone(self.tell(other, (3, 'Brightness', 30)))   # from a second phone
+        self.assertTrue(wait_for(lambda: len(phone.answers) > before))
+        self.assertNotIn(phone.answers[-1][1], (None,), 'the lost one is not called done')
+        time.sleep(0.5)
+        self.assertEqual(self.loads_sent(), ['LOAD 3 0', 'LOAD 3 30'])
+        self.assertEqual(self.room.levels[3], 30)
+        self.assertTrue(self.shows(3, True, 30))
+
+    def test_a_change_at_the_wall_is_not_undone_by_sending_again(self):
+        self.start()
+        phone = self.phone()
+        self.tell(phone, (3, 'Brightness', 58))
+        self.loads_sent()
+        self.room.deaf = 1
+        light = self.lights[3]
+        before = len(phone.answers)
+        phone.send('PUT', '/characteristics', {'characteristics': [
+            {'aid': light.aid, 'iid': light.iid_manager.get_iid(light.on), 'value': 0}]})
+        self.assertTrue(wait_for(lambda: self.room.deaf == 0))
+        self.room.keyboard('switch 3 80')
+        self.assertTrue(wait_for(lambda: len(phone.answers) > before))
+        self.assertIsNotNone(phone.answers[-1][1], 'not called done')
+        time.sleep(0.5)
+        self.assertEqual(self.loads_sent(), ['LOAD 3 0'])
+        self.assertEqual(self.room.levels[3], 80)
+        self.assertTrue(self.shows(3, True, 80))
+
+    def test_a_change_that_took_too_long_is_not_sent_later(self):
+        # The library gives up after RESPONSE_TIMEOUT and tells the app that it failed.
+        from pyhap import hap_handler
+        self.start()
+        phone = self.phone()
+        self.tell(phone, (3, 'Brightness', 58))
+        self.loads_sent()
+        self.room.deaf = 9
+        with mock.patch.object(hap_handler, 'RESPONSE_TIMEOUT', 0.2):
+            self.assertNotIn(self.tell(phone, (3, 'On', 0)), (None, [0]))
+        self.room.deaf = 0
+        self.assertIsNone(self.tell(phone, (3, 'Brightness', 30)))
+        time.sleep(0.5)
+        self.assertEqual(self.loads_sent(), ['LOAD 3 0', 'LOAD 3 30'])
+        self.assertEqual(self.room.levels[3], 30)
+
+    def test_a_change_to_the_level_a_light_already_has(self):
+        self.start()
+        phone = self.phone()
+        self.assertIsNone(self.tell(phone, (1, 'On', 0)))
+        with mock.patch.object(self.room, 'changed', lambda n, level: None):   # says nothing: nothing changed
+            self.assertIsNone(self.tell(phone, (1, 'On', 0)))
+        self.assertEqual(self.loads_sent(), ['LOAD 1 0', 'LOAD 1 0'])
+
     def test_on_and_brightness_together(self):
         self.start()
         phone = self.phone()
@@ -394,8 +508,8 @@ class FullProgram(unittest.TestCase):
         host = phone.sock.getsockname()[0]
         said = [r.getMessage() for r in log.records if ' set ' in r.getMessage()]
         for line, start in zip(said, (
-                'Kitchen (load 1) to On=1, Brightness=40: sent level 40, answered',
-                'Kitchen (load 1) to On=0: sent level 0, answered',
+                'Kitchen (load 1) to On=1, Brightness=40: sent level 40, done',
+                'Kitchen (load 1) to On=0: sent level 0, done',
                 'Kitchen Island (load 2) to On=2: refused, not sent: ',
                 '150.9 to 1: refused, not sent: ',
                 'Living (load 3) to On=True: error, could not reach ',
@@ -666,6 +780,7 @@ class FullProgram(unittest.TestCase):
     def test_messages_of_the_real_lmdi(self):
         # As ptyserver.log recorded them on 2026-12-29, several in one read.
         self.start()
+        self.assertTrue(wait_for(lambda: self.room.subscribed and self.room.commands and not self.room.reports))
         self.room.raw(b'S:OCCUPANCY OCCUPIED 0173392951\r\nS:ROOM OCCUPIED 002\r\nS:LOAD 2 64\r\n')
         self.assertTrue(self.shows(2, True, 64))
         self.room.raw(b'S:BUTTON 0076444416 0 PRESS 240\r\nS:LOAD 3 1\r\nS:LOAD 3 45\r\n')

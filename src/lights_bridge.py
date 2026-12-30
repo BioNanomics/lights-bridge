@@ -23,6 +23,10 @@ lost Pico and in case a status message is lost), and shows in the Home app the
 level the LMDI-100 reports, not just the one last sent. "R:LOAD" is only an acknowledgement
 (the manual says so), so it is not taken as the level.
 
+It is not proof either: a LOAD sent while the LMDI-100 is still reporting its levels
+after a GETLOAD was acknowledged and had no effect. So the bridge waits for the end of
+that report, and calls a change done only when the LMDI-100 reports the new level.
+
 The acknowledgement does show that a command arrived. While the Pico is offline
 its port stays open and swallows what is written, so a command without an
 answer counts as lost: the Home app gets an error, and the bridge keeps asking
@@ -72,6 +76,14 @@ REOPEN_S = 2.0
 # while it does not answer.
 REPLY_S = 3.0
 RETRY_S = 10.0
+
+# After GETLOAD the LMDI-100 also reports each load with an S:LOAD line, within about a
+# second. A LOAD waits for the end of that, REPORT_S at most. The new level is reported
+# within about a second too: without it after CONFIRM_S (or SAME_S if the light had that
+# level already, when there may be nothing to report) the bridge asks for the level.
+REPORT_S = 1.5
+CONFIRM_S = 1.5
+SAME_S = 0.3
 
 # The poll calls the Pico lost after this many missed answers in a row, asking again
 # MISS_RETRY_S after each, so that a short break in the WiFi is not an outage. With a
@@ -217,6 +229,14 @@ class NoAnswer(OSError):
     """A command was written, but the LMDI-100 did not answer it."""
 
 
+class NotDone(Exception):
+    """The LMDI-100 answers, but the light did not do what was asked."""
+
+
+class Replaced(NotDone):
+    """The change was given up for a newer one."""
+
+
 class LmdiLine:
     """The board's port, held open both ways.
 
@@ -248,12 +268,18 @@ class LmdiLine:
         self.on_change = lambda: None
         self.waiting = []            # (start of the answer, Event) per request
         self.waiting_lock = threading.Lock()
+        self.changing = threading.Lock()        # one change at a time, until it is confirmed
+        self.levels = {}             # load -> the level the LMDI-100 reported last
+        self.reporting = set()       # loads whose S:LOAD after a GETLOAD is still to come
+        self.report_end = 0.0        # not waited for after this
+        self.told = threading.Condition(self.lock)   # a level was reported
 
     def _open(self):
         with self.lock:
             if self.fd is None:
                 self.target = os.path.realpath(self.path)
                 self.fd = self.opener(self.path)   # OSError when the board is not connected
+                self.reporting.clear()
             return self.fd
 
     def close(self):
@@ -265,12 +291,23 @@ class LmdiLine:
                     pass
                 self.fd = None
 
-    def send(self, data):
+    def send(self, data, still_wanted=None):
+        """Write one command. A LOAD waits for the end of a level report first.
+
+        still_wanted is called just before writing, and may raise to give up.
+        """
         with self.lock:
+            if data.startswith(b'LOAD'):
+                self.told.wait_for(lambda: not self.reporting, self.report_end - time.monotonic())
             wait = self.last + self.gap_s - time.monotonic()
             if wait > 0:
                 time.sleep(wait)
             fd = self._open()
+            if still_wanted:
+                still_wanted()
+            if data.startswith(b'GETLOAD'):
+                self.reporting = {int(n) for n in re.findall(rb'\d+', data)}
+                self.report_end = time.monotonic() + REPORT_S
             try:
                 os.write(fd, data)
             except OSError:
@@ -278,7 +315,7 @@ class LmdiLine:
                 raise
             self.last = time.monotonic()
 
-    def request(self, data, answer, one_miss_is_lost=True):
+    def request(self, data, answer, one_miss_is_lost=True, still_wanted=None):
         """Send a command and wait for the line that starts with `answer`.
 
         Raises OSError when the port cannot be written, or NoAnswer. Either means that
@@ -288,7 +325,7 @@ class LmdiLine:
         with self.waiting_lock:
             self.waiting.append(waiter)
         try:
-            self.send(data)
+            self.send(data, still_wanted)
             if not waiter[1].wait(REPLY_S):
                 raise NoAnswer(f'no answer to {data.decode("ascii").strip()!r}; is the Pico connected?')
         except OSError as e:
@@ -300,6 +337,47 @@ class LmdiLine:
                 if waiter in self.waiting:
                     self.waiting.remove(waiter)
 
+    def change(self, load, level, cancelled=lambda: False, replaced=lambda: False):
+        """Set a load to a level, and return when the LMDI-100 reports that level.
+
+        A change that was acknowledged but had no effect is sent once more, unless it was
+        cancelled, replaced by a newer one, or the light was changed by someone else.
+        Raises NotDone if the light does not follow, OSError if the LMDI-100 is lost.
+        """
+        with self.changing:
+            if not self.answering:
+                # Waiting for each change in turn would hold up the Home app: it gets
+                # its answers one after another, and a dragged slider sends many.
+                raise NoAnswer('not sent, no answer to the last command; is the Pico connected?')
+            before = self.levels.get(load)
+
+            def first():
+                if cancelled():
+                    raise Replaced('not sent, it was given up')
+
+            def again():
+                if cancelled() or replaced():
+                    raise Replaced('acknowledged without effect, and a newer change came')
+                now = self.levels.get(load)
+                if now != before and before is not None:
+                    raise NotDone(f'the light went to {now} instead')
+
+            for still_wanted in (first, again):
+                self.request(set_command(load, level), f'R: LOAD {load} {level}', still_wanted=still_wanted)
+                with self.lock:
+                    if before != level and self.told.wait_for(lambda: self.levels.get(load) == level, CONFIRM_S):
+                        return
+                if before == level:
+                    time.sleep(SAME_S)
+                if replaced() or cancelled():
+                    again()
+                self.request(get_command([load]), f'R: GETLOAD {load}')
+                if self.levels.get(load) == level:
+                    return
+                again()
+                log.info('load %d was set to %d and acknowledged, but is at %s', load, level, self.levels.get(load))
+            raise NotDone(f'acknowledged twice, but the light is still at {self.levels.get(load)}')
+
     def lost(self):
         if self.answering:
             self.answering = False
@@ -308,6 +386,16 @@ class LmdiLine:
 
     def _heard(self, text):
         self.heard_at = time.monotonic()
+        said = parse_line(text)
+        if said and said[0] == 'level':
+            with self.lock:
+                self.levels[said[1]] = said[2]
+                if text.upper().startswith('R') and said[2] != UNKNOWN_LEVEL:
+                    # Its S:LOAD comes after this. One before was about an earlier LOAD.
+                    self.reporting.add(said[1])
+                else:
+                    self.reporting.discard(said[1])
+                self.told.notify_all()
         words = re.sub(r'^\s*R:\s*', 'R: ', text.upper()).split()
         if words[:1] == ['R:']:
             with self.waiting_lock:
@@ -446,6 +534,7 @@ def build_driver(settings, line, apps=None):
         def __init__(self, light):
             self.light = light
             self.turn = asyncio.Lock()
+            self.newest = 0   # the number of the change that came last
 
         async def on_set(self, values, context):
             light = self.light
@@ -453,12 +542,15 @@ def build_driver(settings, line, apps=None):
             change = '%s set %s (load %d) to %s' % (
                 host_of(context.client_addr), light.display_name, light.load,
                 ', '.join(f'{name}={value!r}' for name, value in by_name.items()))
+            self.newest += 1
+            number, cancelled = self.newest, threading.Event()
             try:
                 # One at a time, in the order they came: On goes back to the brightness
                 # that the change before it set.
                 async with self.turn:
                     level = wanted_level(by_name, light.dim)
-                    await asyncio.get_running_loop().run_in_executor(None, light.send, level)
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, line.change, light.load, level, cancelled.is_set, lambda: self.newest != number)
                     if level > 0:
                         light.dim = level
             except ValueError as e:
@@ -468,10 +560,16 @@ def build_driver(settings, line, apps=None):
                 log.error('%s: error, could not reach the LMDI-100 at %s: %s', change, line.path, e)
                 # The write is undone, and the Home app shows the light as not responding.
                 raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE) from e
+            except NotDone as e:
+                log.error('%s: error, not done: %s', change, e)
+                if not isinstance(e, Replaced) and 0 <= line.levels.get(light.load, UNKNOWN_LEVEL) <= 100:
+                    asyncio.get_running_loop().call_soon(light.show, line.levels[light.load])
+                raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE) from e
             except asyncio.CancelledError:
+                cancelled.set()   # the thread may still be at it: do not let it send later
                 log.error('%s: error, it took too long or the app hung up', change)
                 raise
-            log.info('%s: sent level %d, answered', change, level)
+            log.info('%s: sent level %d, done', change, level)
             asyncio.get_running_loop().call_soon(light.show, level)
 
     class Light(Accessory):
@@ -497,13 +595,6 @@ def build_driver(settings, line, apps=None):
         def available(self):
             """False makes the Home app show "No Response" when it reads the light."""
             return line.answering
-
-        def send(self, level):
-            if not line.answering:
-                # Waiting for each change in turn would hold up the Home app: it gets
-                # its answers one after another, and a dragged slider sends many.
-                raise NoAnswer('not sent, no answer to the last command; is the Pico connected?')
-            line.request(set_command(self.load, level), f'R: LOAD {self.load} {level}')
 
         def show(self, level):
             """Show a level in the Home app: off keeps the brightness to come back to."""
