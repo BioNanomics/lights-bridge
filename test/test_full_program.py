@@ -82,9 +82,10 @@ class Phone:
     def __init__(self, driver):
         from pyhap.hap_crypto import HAPCrypto
         self.answers = []   # (seconds since the first request, body), in the order they came
-        self.events = []    # (aid, iid, value) the bridge sent without being asked
+        self.closed = threading.Event()   # set: the bridge ended the connection
         self.first = None
         self.sock = socket.create_connection((driver.state.address, driver.state.port), 5)
+        self.sock.settimeout(None)   # keep listening, however long the bridge is silent
         port = self.sock.getsockname()[1]
         ends = []
 
@@ -101,7 +102,10 @@ class Phone:
         self.thread.start()
 
     def close(self):
-        self.sock.shutdown(socket.SHUT_RDWR)
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass   # the bridge closed it first
         self.thread.join(5)
         self.sock.close()
 
@@ -119,6 +123,7 @@ class Phone:
             except OSError:
                 return
             if not data:
+                self.closed.set()
                 return
             self.crypto.receive_data(data)
             buf += self.crypto.decrypt()
@@ -129,9 +134,7 @@ class Phone:
                 if len(rest) < size:
                     break
                 body, buf = rest[:size], rest[size:]
-                if head.startswith(b'EVENT'):
-                    self.events += [(c['aid'], c['iid'], c['value']) for c in json.loads(body)['characteristics']]
-                else:
+                if not head.startswith(b'EVENT'):
                     self.answers.append((time.monotonic() - self.first, json.loads(body) if body else None))
 
 
@@ -142,6 +145,7 @@ class FullProgram(unittest.TestCase):
                       mock.patch.object(lb.signal, 'signal'),   # main() is not in the main thread here
                       mock.patch.object(lb, 'REPLY_S', 0.5, create=True),
                       mock.patch.object(lb, 'RETRY_S', 0.3, create=True),
+                      mock.patch.object(lb, 'MISS_RETRY_S', 0.1, create=True),
                       mock.patch.object(lb, 'FRESH_S', 0.2, create=True)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -341,35 +345,64 @@ class FullProgram(unittest.TestCase):
         self.room.keyboard('switch 3 20')
         self.assertTrue(self.shows(3, True, 20), 'subscribed again')
 
-    def test_the_home_app_is_told_when_the_pico_is_back_and_nothing_changed(self):
-        # 2026-12-30, 14:53:00: the Pico was back with the same levels as before, so the
-        # bridge sent nothing, and the tiles still showed No Response at 14:55.
-        self.start()
+    def read_lights(self, phone):
+        phone.answers.clear()
+        phone.send('GET', f'/characteristics?id={self.ids(1, 2, 3)}')
+        self.assertTrue(wait_for(lambda: phone.answers))
+        return [c.get('status') or c['value'] for c in phone.answers[0][1]['characteristics']]
+
+    def test_an_open_home_app_is_made_to_read_again_when_the_pico_is_lost_and_when_it_is_back(self):
+        # 2026-12-30: an open Home app kept its old tiles for minutes after the Pico was
+        # unplugged, and "No Response" after it was back, although it was sent the levels.
+        self.start(poll=1)
         self.room.keyboard('switch 1 100')
         self.room.keyboard('switch 2 26')
         self.assertTrue(self.shows(1, True, 100) and self.shows(2, True, 26))
-        phone = self.phone()
-        chars = [tuple(map(int, i.split('.'))) for i in self.ids(1, 2, 3).split(',')]
-        phone.send('PUT', '/characteristics', {'characteristics': [
-            {'aid': aid, 'iid': iid, 'ev': True} for aid, iid in chars]})
-        self.room.keyboard('unplug')
-        time.sleep(2 * lb.FRESH_S)
-        phone.send('GET', f'/characteristics?id={self.ids(1, 2, 3)}')
-        self.assertTrue(wait_for(lambda: len(phone.answers) == 2))
-        self.assertEqual([c['status'] for c in phone.answers[1][1]['characteristics']], [NO_RESPONSE] * 6)
-        phone.events.clear()
-        self.room.keyboard('plug')
         levels = [True, 100, True, 26, False, 100]
-        now = {(*char, value) for char, value in zip(chars, levels)}
-        self.assertTrue(wait_for(lambda: set(phone.events) >= now, 4), f'told only {phone.events}')
-        self.assertEqual(set(phone.events), now)
-        # Once is enough: the next answer with the same levels is not sent on.
+        phone = self.phone()
+        self.assertEqual(self.read_lights(phone), levels)
+        pairing = socket.create_connection((self.driver.state.address, self.driver.state.port), 5)
+        self.addCleanup(pairing.close)
+        self.room.keyboard('unplug')      # and nobody touches the app
+        self.assertTrue(phone.closed.wait(5), 'not disconnected when the Pico was lost')
+        phone = self.phone()
+        self.assertEqual(self.read_lights(phone), [NO_RESPONSE] * 6)
+        self.assertFalse(phone.closed.wait(2), 'once per outage is enough')
+        self.room.keyboard('plug')        # with the same levels as before
+        self.assertTrue(phone.closed.wait(5), 'not disconnected when the Pico was back')
+        phone = self.phone()
+        self.assertEqual(self.read_lights(phone), levels)
+        self.assertFalse(phone.closed.wait(2), 'once is enough')
+        self.assertFalse(select.select([pairing], [], [], 0)[0], 'an iPhone that is still pairing is left alone')
+
+    def test_a_short_break_is_not_an_outage(self):
+        answered = []
+        real = lb.Feedback.ask
+
+        def ask(feedback, *args, **kwargs):
+            answered.append(real(feedback, *args, **kwargs))
+            return answered[-1]
+        with mock.patch.object(lb.Feedback, 'ask', ask):
+            self.start(poll=1)
+            phone = self.phone()
+            self.assertTrue(wait_for(lambda: answered))
+            self.room.keyboard('unplug')
+            self.assertTrue(wait_for(lambda: answered[-1] is False))
+            self.assertTrue(self.lights[1].available, 'one missed answer')
+            self.room.keyboard('plug')
+            self.assertTrue(wait_for(lambda: answered[-1] is True))
+            self.assertEqual(self.read_lights(phone), [False, 100] * 3)
+            self.assertFalse(phone.closed.wait(1), 'the Home app was disconnected for nothing')
+
+    def test_a_home_app_that_got_an_error_in_a_short_break_reads_again(self):
+        self.start()
+        phone = self.phone()
         time.sleep(2 * lb.FRESH_S)
-        phone.events.clear()
-        phone.send('GET', f'/characteristics?id={self.ids(1, 2, 3)}')
-        self.assertTrue(wait_for(lambda: len(phone.answers) == 3))
-        time.sleep(0.6)
-        self.assertEqual(phone.events, [])
+        self.room.keyboard('unplug')
+        self.assertEqual(self.read_lights(phone), [NO_RESPONSE] * 6)
+        self.room.keyboard('plug')
+        self.assertTrue(phone.closed.wait(5))
+        self.assertEqual(self.read_lights(self.phone()), [False, 100] * 3)
 
     def test_the_poll_finds_a_change_whose_message_was_lost(self):
         self.start(poll=1)

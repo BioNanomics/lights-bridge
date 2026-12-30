@@ -18,9 +18,9 @@ Interface Host Commands", No. 25355 rev. 1):
     S:ONLINE                  sent by the LMDI-100 when it powers up
 
 So the bridge keeps the port open and reads it: it subscribes to load status,
-asks for every level when it connects (and every PollSeconds, in case a
-status message is lost), and shows in the Home app the level the LMDI-100
-reports, not just the one last sent. "R:LOAD" is only an acknowledgement
+asks for every level when it connects (and every PollSeconds, to notice a
+lost Pico and in case a status message is lost), and shows in the Home app the
+level the LMDI-100 reports, not just the one last sent. "R:LOAD" is only an acknowledgement
 (the manual says so), so it is not taken as the level.
 
 The acknowledgement does show that a command arrived. While the Pico is offline
@@ -28,13 +28,17 @@ its port stays open and swallows what is written, so a command without an
 answer counts as lost: the Home app gets an error, and the bridge keeps asking
 until the LMDI-100 answers again. Until then it refuses changes at once.
 
+An open Home app shows "No Response", and stops showing it, only after it has read
+the lights itself. So when the Pico is lost, and when it is back, the bridge closes
+the Home apps' connections: they connect again and read.
+
 Configuration lives in config.yaml (flat `key: value`, read by bridge_config):
 
     Port: /opt/remote-serial-pico/ports/Lights_pico   # the serial port
     Light.Kitchen: 1                    # one line per light: Home app name: DLM load (1-64)
     HomeKitPort: 51827                  # optional
     StateFile: /var/lib/lights-bridge/lights-bridge.state   # optional
-    PollSeconds: 300                    # optional, 0: only ask when connecting
+    PollSeconds: 30                     # optional, 0: only ask when connecting
 
 Run:  python lights_bridge.py --config config.yaml
 The first start prints the setup code to type into the Home app.
@@ -71,6 +75,12 @@ REOPEN_S = 2.0
 # while it does not answer.
 REPLY_S = 3.0
 RETRY_S = 10.0
+
+# The poll calls the Pico lost after this many missed answers in a row, asking again
+# MISS_RETRY_S after each, so that a short break in the WiFi is not an outage. With a
+# poll every 30 s an open Home app hears of it after 50 s at most.
+MISSES = 3
+MISS_RETRY_S = 5.0
 
 # When the Home app reads a light and the LMDI-100 has been silent for this long,
 # ask it before answering, so that an offline Pico is not hidden until the next poll.
@@ -171,7 +181,7 @@ def bridge_settings(cfg):
         'lights': lights,
         'hap_port': whole_number(cfg, 'HomeKitPort', 51827, 1, 65535),
         'state_file': state_file,
-        'poll_s': whole_number(cfg, 'PollSeconds', 300, 0, 86400),
+        'poll_s': whole_number(cfg, 'PollSeconds', 30, 0, 86400),
     }
 
 
@@ -240,10 +250,11 @@ class LmdiLine:
                 raise
             self.last = time.monotonic()
 
-    def request(self, data, answer):
+    def request(self, data, answer, one_miss_is_lost=True):
         """Send a command and wait for the line that starts with `answer`.
 
-        Raises OSError when the port cannot be written, or NoAnswer.
+        Raises OSError when the port cannot be written, or NoAnswer. Either means that
+        the LMDI-100 is lost, unless one_miss_is_lost is False: then NoAnswer does not.
         """
         waiter = (answer.upper().split(), threading.Event())
         with self.waiting_lock:
@@ -252,15 +263,16 @@ class LmdiLine:
             self.send(data)
             if not waiter[1].wait(REPLY_S):
                 raise NoAnswer(f'no answer to {data.decode("ascii").strip()!r}; is the Pico connected?')
-        except OSError:
-            self._lost()
+        except OSError as e:
+            if one_miss_is_lost or not isinstance(e, NoAnswer):
+                self.lost()
             raise
         finally:
             with self.waiting_lock:
                 if waiter in self.waiting:
                     self.waiting.remove(waiter)
 
-    def _lost(self):
+    def lost(self):
         if self.answering:
             self.answering = False
             self.losses += 1
@@ -296,7 +308,7 @@ class LmdiLine:
                 except OSError as e:
                     log.debug('port %s not ready: %s', self.path, e)
                     self.close()
-                    self._lost()
+                    self.lost()
                     stop.wait(self.reopen_s)
                     continue
             fd = self.fd
@@ -428,7 +440,6 @@ def build_driver(settings, line):
             self.load = load
             self.dim = saved.get(load)   # the level On goes back to
             self.last_sent = (None, 0.0)
-            self.losses_told = line.losses
             self.set_info_service(manufacturer='Wattstopper (DLM)', model='LMDI-100 load',
                                   serial_number=f'load-{load}')
             svc = self.add_preload_service('Lightbulb', chars=['Brightness'])
@@ -476,13 +487,6 @@ def build_driver(settings, line):
                 saved.set(self.load, self.dim)
             if self.on.get_value() != (level > 0):
                 self.on.set_value(level > 0)
-            if line.answering and self.losses_told != line.losses:
-                # The first level after an outage. set_value tells the Home app only about
-                # a value that changed, so with the same level as before it would hear
-                # nothing and could keep showing "No Response". Tell it anyway, once.
-                self.losses_told = line.losses
-                self.on.notify()
-                self.brightness.notify()
 
     driver = AccessoryDriver(port=settings['hap_port'], persist_file=settings['state_file'])
     bridge = Bridge(driver, 'Lights')
@@ -496,41 +500,70 @@ def build_driver(settings, line):
     return driver, lights
 
 
+def reconnect_home_apps(driver):
+    """Close the Home apps' connections, so that they connect again and read the lights.
+
+    HomeKit cannot push "No Response", and pushing a level does not clear it: on
+    2026-12-30 an open app received the levels and still showed it. Reading does both.
+    A connection without encryption yet is left alone: it may be an iPhone pairing.
+    """
+    apps = [c for c in list(driver.http_server.connections.values()) if c.hap_crypto]
+    for connection in apps:
+        connection.close()
+    log.info('closed %d Home app connection(s), so that they read the lights again', len(apps))
+
+
 class Feedback:
     """Turns what the LMDI-100 says into what the Home app shows."""
 
-    def __init__(self, settings, line, lights, call=lambda fn, *a: fn(*a)):
+    def __init__(self, settings, line, lights, call=lambda fn, *a: fn(*a), reconnect=lambda: None):
         self.loads = [load for _, load in settings['lights']]
         self.line = line
         self.by_load = {light.load: light for light in lights}
         self.call = call   # runs fn(*args) on the HomeKit event loop
         self.wake = threading.Event()   # set: ask_loop asks now
+        self.reconnect = reconnect      # makes the Home apps read the lights again
         self.lost = False
+        self.misses = 0                 # asks without an answer, in a row
+        self.losses_seen = line.losses
 
     def ask(self, subscribe=True):
         """Ask for every level, and subscribe to load status. True: answered."""
         try:
             if subscribe:
-                self.line.request(SUBSCRIBE, 'R: STATUS')
-            self.line.request(get_command(self.loads), 'R: GETLOAD')
+                self.line.request(SUBSCRIBE, 'R: STATUS', one_miss_is_lost=False)
+            self.line.request(get_command(self.loads), 'R: GETLOAD', one_miss_is_lost=False)
         except OSError as e:
-            if not self.lost:   # said once, not at every try
+            self.misses += 1
+            if self.misses == MISSES:
+                self.line.lost()   # before they read again
+                self.call(self.reconnect)
+            if self.line.answering:
+                log.info('missed answer %d of %d: %s', self.misses, MISSES, e)
+            elif not self.lost:   # said once, not at every try
                 log.warning('the lights cannot be reached, trying every %g s: %s', RETRY_S, e)
-            self.lost = True
+                self.lost = True
             return False
+        self.misses = 0
         if self.lost:
             log.info('the lights can be reached again')
         self.lost = False
+        if self.losses_seen != self.line.losses:
+            # Some app was told "No Response", perhaps after one missed answer only.
+            self.losses_seen = self.line.losses
+            self.call(self.reconnect)
         return True
 
     def ask_loop(self, poll_s, stop):
         """Ask when woken (the port opened, the LMDI-100 restarted, was lost or
-        is back), every poll_s seconds (0: never), and every RETRY_S while there
-        is no answer. Runs in its own thread: the reader must stay free to read.
+        is back), every poll_s seconds (0: never), and while there is no answer
+        every MISS_RETRY_S, then every RETRY_S. Runs in its own thread: the reader
+        must stay free to read.
         """
         answered = False
         while True:
-            woken = self.wake.wait((poll_s or None) if answered else RETRY_S)
+            woken = self.wake.wait((poll_s or None) if answered else
+                                   MISS_RETRY_S if self.misses < MISSES else RETRY_S)
             if stop.is_set():
                 return
             self.wake.clear()
@@ -576,7 +609,8 @@ def main(argv=None):
     line = LmdiLine(settings['port'])
     driver, lights = build_driver(settings, line)
     feedback = Feedback(settings, line, lights,
-                        call=lambda fn, *a: driver.loop.call_soon_threadsafe(fn, *a))
+                        call=lambda fn, *a: driver.loop.call_soon_threadsafe(fn, *a),
+                        reconnect=lambda: reconnect_home_apps(driver))
     line.on_line = feedback.on_line
     line.on_connect = line.on_change = feedback.wake.set
     log.info('bridge for %d light(s) on %s, HomeKit port %d', len(settings['lights']),

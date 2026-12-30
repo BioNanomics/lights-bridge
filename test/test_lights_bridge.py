@@ -82,7 +82,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(s['port'], '/opt/rsp/ports/Lights_pico')
         self.assertEqual(s['lights'], [('Kitchen', 1), ('Kitchen Island', 2), ('Living', 3)])
         self.assertEqual(s['state_file'], '/var/lib/lights-bridge/lights-bridge.state')
-        self.assertEqual((s['hap_port'], s['poll_s']), (51827, 300))
+        self.assertEqual((s['hap_port'], s['poll_s']), (51827, 30))
 
     def test_optional_settings(self):
         s = lb.bridge_settings(bridge_config.parse_flat_yaml(

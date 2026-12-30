@@ -14,6 +14,7 @@ Port: /opt/remote-serial-pico/ports/Lights_pico
 # Light.Living: 3
 
 # Optional: the HomeKit port (the blinds bridge uses 51826), and seconds
-# between asking the LMDI-100 for every level (0: only on connect).
+# between asking the LMDI-100 for every level (0: only on connect). A lost Pico
+# is noticed about 20 seconds after the first of these that gets no answer.
 # HomeKitPort: 51827
-# PollSeconds: 300
+# PollSeconds: 30

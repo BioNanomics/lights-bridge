@@ -206,14 +206,19 @@ After editing the `Light.` lines: `sudo systemctl restart lights-bridge.service`
 `R:LOAD …` is only an acknowledgement (the manual says so), so it is not taken
 as a level; the Home app shows what `GETLOAD` and `S:LOAD` report. It does show
 that the command arrived: while a Pico is offline its port stays open and what is
-written to it is lost. So when a command gets no answer within 3 seconds, the
-bridge sends the Home app an error. Until the LMDI-100 answers again, it refuses
+written to it is lost. So when a change or a read from the Home app gets no answer within
+3 seconds, the bridge sends the app an error. The bridge also asks by itself every
+`PollSeconds` (30), and calls the Pico lost after three missed answers in a row: about 50
+seconds at most, while a break of a few seconds in the WiFi is not an outage. Until the LMDI-100 answers again, it refuses
 every change at once and does not write it to the port. It asks again every 10
-seconds, and reads all levels as soon as there is an answer. It then sends every
-level to the Home apps that are connected, also when nothing changed: they were told
-the lights did not respond, and would not hear otherwise that they are back. A level of
+seconds, and reads all levels as soon as there is an answer. A level of
 255 means the LMDI-100 cannot read that load: the bridge logs it and leaves the
 light as it was.
+
+An open Home app shows **No Response**, and stops showing it, only after it has read the
+lights itself: HomeKit cannot push an error, and pushing the levels does not clear one.
+So when the Pico is lost, and when it is back, the bridge closes the Home apps'
+connections once. They connect again by themselves and read the lights.
 
 The bridge holds the port open to read these, and opens it again when PtyServer
 restarts (the port then points to a new pty) or the board comes back. Nothing
@@ -230,7 +235,7 @@ in CR LF.
 | What you see | What it means |
 |---|---|
 | **Lights** does not appear under More options | The iPhone is not on the Pi's network, or the bridge is not running: `systemctl status lights-bridge.service` |
-| A light shows **No Response**, or keeps loading after a change | The LMDI-100 did not answer: the Pico is not connected, or the wiring between it and the LMDI-100 is loose. The lights come back by themselves, about 10 seconds after the connection does. `remote-serial-pico status`, then `sudo journalctl -u lights-bridge.service -n 30`. After a power loss, `remote-serial-pico status` can still say "connected" for a while: on 2026-12-29 it took more than 15 minutes |
+| A light shows **No Response**, or keeps loading after a change | The LMDI-100 did not answer: the Pico is not connected, or the wiring between it and the LMDI-100 is loose. The lights should come back by themselves, within about 15 seconds of the connection. `remote-serial-pico status`, then `sudo journalctl -u lights-bridge.service -n 30`. After a power loss, `remote-serial-pico status` can still say "connected" for a while: on 2026-12-29 it took more than 15 minutes |
 | Lights work from the Home app but never show wall-switch changes | `STATUS LOAD` is not getting through or the LMDI-100 is not answering: with `remote-serial-pico-v2`, `grep -i "load" /opt/remote-serial-pico/data/ptyserver.log` shows what went each way. The poll still corrects the Home app every `PollSeconds` |
 | "the LMDI-100 cannot read its level" in the journal | The LMDI-100 answered 255 for that load: a DLM wiring or load-id problem, not the bridge |
 | No setup code in the log | See [Pair it with the Home app](#pair-it-with-the-home-app) |
@@ -289,6 +294,8 @@ After an install or an update:
    nothing, and the app should not keep showing the new level. Change a light at the wall
    meanwhile.
 7. Plug the Pico in again and wait a minute. The tiles come back and show the wall change.
+8. The same with the Home app left open and untouched: within about a minute after unplugging the tiles
+   should show **No Response**, and within about a minute after plugging in again the levels.
 
 Make sure which Pico you unplug: follow the serial cable, the lights Pico is the one
 connected to the LMDI-100.
@@ -308,12 +315,19 @@ connected to the LMDI-100.
 | Lights Pico plugged in again, about 18:30 | All three tiles come back, with a change made at the wall meanwhile (Living) |
 | Retest with the fix (`d48c796`), about 19:28: lights Pico unplugged, no change made in the app | The Home app showed **No Response** |
 
-On 2026-12-30, with `a2609f4`:
+On 2026-12-30:
 
 | Tested | Result |
 | --- | --- |
-| Lights Pico unplugged, about 14:50 | All three tiles showed **No Response**, without a slider to drag |
-| Plugged in again, about 14:53 | **Failed.** The bridge had all levels at 14:53:00, but the tiles still showed **No Response** at 14:55, after the Home app was closed and opened again. No level had changed, so the bridge had not told the app. It does now; whether that clears the tiles on an iPhone is not tested yet |
+| `a2609f4`: lights Pico unplugged, about 14:50 | All three tiles showed **No Response**, without a slider to drag |
+| `a2609f4`: plugged in again, about 14:53 | **Failed.** The bridge had all levels at 14:53:00, but the tiles still showed **No Response** at 14:55, after the Home app was closed and opened again |
+| `73cbbdc`: unplugged at about 15:20, Home app left open | **Failed.** The bridge noticed at 15:23:57, but at 15:25:40 the tiles still showed the old levels. 16 changes made in the app got an error, which it did not show |
+| `73cbbdc`: Home app closed and opened again, still unplugged | All three tiles showed **No Response** |
+| `73cbbdc`: plugged in again at about 15:30:50, Home app left open | **Failed.** The bridge sent the levels at 15:30:54 and the iPhone received them, but at 15:32 the tiles still showed **No Response** |
+
+`73cbbdc` sent the levels to the open app when the Pico was back. That did not help, so it is
+replaced: the bridge now makes the app connect and read again, both when the Pico is lost and
+when it is back. Whether that updates the tiles of an open app is not tested on an iPhone yet.
 
 In the failed test of 2026-12-29 the bridge logged an error for each of the 17 changes, but one after another,
 3 seconds each. In a replay on a computer the seventh error of a drag came after 21 seconds, and
@@ -321,8 +335,8 @@ the app's next look at the tile had to wait for it too. Now all of them come aft
 opening the app checks the connection. Opening the app was retested at 19:28; the bridge noticed the
 outage from the app's own reading, not from the 5-minute poll.
 
-**Not tested on the real lights yet:** the tiles coming back by themselves after an outage in which
-no level changed; dragging a slider while the Pico is unplugged, with the fix
+**Not tested on the real lights yet:** an open Home app showing **No Response** after the Pico
+is lost, and the levels after it is back, without being touched; dragging a slider while the Pico is unplugged, with the fix
 (what the iPhone shows after an error is up to the Home app); the quicker answer to an iPhone that
 reconnects while the lights are offline, added after the retest; changes at the wall for loads 1 and 2, the LMDI-100
 losing its power, and a light coming back on at its last brightness after a restart. The automatic
