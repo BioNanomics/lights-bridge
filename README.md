@@ -331,11 +331,14 @@ On 2026-12-30:
 | `73cbbdc`: plugged in again at about 15:30:50, Home app left open | **Failed.** The bridge sent the levels at 15:30:54 and the iPhone received them, but at 15:32 the tiles still showed **No Response** |
 | `a075c8d`: unplugged at about 16:40 and again at 16:54, Home app left open | All tiles changed to **No Response** by themselves. The iPhone was back 16 seconds and 0.14 seconds after it was disconnected |
 | `a075c8d`: plugged in again, bridge ready at 16:44:56 and 16:57:33, Home app left open | **Failed**, twice. The iPhone was disconnected but came back only after 4 and 6 minutes, so the tiles still showed **No Response** |
+| `34b94c1`: unplugged at about 17:35, Home app left open | All three tiles changed to **No Response** by themselves. The iPhone was not connected when the Pico was lost. It connected by itself 21 seconds after the bridge had noticed, and got the error at once |
+| `34b94c1`: plugged in again at about 17:37, Home app left open | **Works, one test so far.** The tiles came back by themselves. The iPhone was back about 3 seconds after the bridge had the Pico again, and read all three lights without an error |
 
 `73cbbdc` sent the levels to the open app when the Pico was back, which did not help. `a075c8d` made the
-app connect and read again: that works when the Pico is lost, not when it is back. The bridge now also
-announces itself again when the Pico is back. Whether that brings an open app back is not tested on an
-iPhone yet.
+app connect and read again: that works when the Pico is lost, not when it is back. `34b94c1` also
+announces the bridge again when the Pico is back, and in the one test so far the open app then came back
+by itself. One announcement was enough, so the repeats were not needed. In that test the bridge had no iPhone to
+disconnect when the Pico was lost; that part was seen working with `a075c8d` only.
 
 In the failed test of 2026-12-29 the bridge logged an error for each of the 17 changes, but one after another,
 3 seconds each. In a replay on a computer the seventh error of a drag came after 21 seconds, and
@@ -343,12 +346,16 @@ the app's next look at the tile had to wait for it too. Now all of them come aft
 opening the app checks the connection. Opening the app was retested at 19:28; the bridge noticed the
 outage from the app's own reading, not from the 5-minute poll.
 
-**Not tested on the real lights yet:** an open Home app showing the levels after the Pico is
-back, without being touched; dragging a slider while the Pico is unplugged, with the fix
-(what the iPhone shows after an error is up to the Home app); the quicker answer to an iPhone that
-reconnects while the lights are offline, added after the retest; changes at the wall for loads 1 and 2, the LMDI-100
-losing its power, and a light coming back on at its last brightness after a restart. The automatic
-tests cover these with the simulated LMDI-100.
+**Still open on the real lights:**
+
+- A repeat of the unplug test with `34b94c1`, with the iPhone connected at the moment the Pico is lost.
+- Moving a slider while the Pico is unplugged, with the latest version. The bridge refuses the change, but the
+  app may not show an error: with `73cbbdc` it did not.
+- Changes at the wall compared with the tiles for Kitchen and Kitchen Island (loads 1 and 2).
+- The LMDI-100 losing its power.
+- A light that was off coming back on at its last brightness after a restart of the service.
+
+The automatic tests cover the bridge's side of these with the simulated LMDI-100, not what the iPhone shows.
 
 ### Open question: the kitchen lights came on by themselves
 
@@ -367,17 +374,23 @@ switched it. What the log shows:
 - **Known:** the bridge sent no command for load 1, and no wall button press was logged. The moment load 1
   came on is not in the log.
 - **Most likely, not proven:** the DLM room switches the Kitchen light on when the room becomes
-  occupied, just as it switched the lights off when it became vacant. This was the only change from
-  vacant to occupied in the log that day, so there is nothing to compare it with. The room's
-  DLM settings were not checked.
+  occupied, just as it switched the lights off when it became vacant. The same was seen twice on
+  2026-12-30, see below. The room's DLM settings were not checked.
 - **Unlikely:** a stray signal from the Pico or its converter losing power. It would have to form a whole
   `LOAD 1 100` command with its line end. In the outage before, with the room vacant, all three
   loads were still at 0 afterwards. The serial line itself was not measured.
 - **Seen again on 2026-12-30, with the Pico connected:** at 14:49:42 a motion sensor reported the room
   occupied, and in the same second loads 1 and 2 began to rise, to 100 and 26. The bridge had sent no `LOAD`
   command that day. The Pico was unplugged only after that. This supports the motion sensor as the cause.
+- **And again that day, just before the 17:35 unplug test:** at 17:34:45 a motion sensor reported the room
+  occupied, after it had been vacant since 16:00, and in the same second load 1 began to rise, to 100. The Pico
+  still answered at 17:34:51. No `LOAD` command and no wall button press was logged at that time, and after the
+  Pico was back the bridge only asked for levels. Load 2 stayed off. It had last been switched off by a command,
+  load 1 by the room becoming vacant. A guess: the room switches on again only what it switched off itself.
+- **Losing the Pico alone did not switch a light on:** in the outages at 16:40 and 16:54 that day, with the
+  room vacant, all three loads were at 0 before and after.
 
-To tell them apart, with the Pico plugged in and left alone: switch all lights off, leave the room until
+To settle it, with the Pico plugged in and left alone: switch all lights off, leave the room until
 it is reported vacant, then walk in without touching a switch or the app. If the Kitchen light comes
 on, it is the motion sensor. Then switch the lights off and unplug the Pico while the room is still
 occupied: if a light comes on only then, suspect a stray signal.
