@@ -209,7 +209,9 @@ that the command arrived: while a Pico is offline its port stays open and what i
 written to it is lost. So when a command gets no answer within 3 seconds, the
 bridge sends the Home app an error. Until the LMDI-100 answers again, it refuses
 every change at once and does not write it to the port. It asks again every 10
-seconds, and reads all levels as soon as there is an answer. A level of
+seconds, and reads all levels as soon as there is an answer. It then sends every
+level to the Home apps that are connected, also when nothing changed: they were told
+the lights did not respond, and would not hear otherwise that they are back. A level of
 255 means the LMDI-100 cannot read that load: the bridge logs it and leaves the
 light as it was.
 
@@ -306,13 +308,21 @@ connected to the LMDI-100.
 | Lights Pico plugged in again, about 18:30 | All three tiles come back, with a change made at the wall meanwhile (Living) |
 | Retest with the fix (`d48c796`), about 19:28: lights Pico unplugged, no change made in the app | The Home app showed **No Response** |
 
-In the failed test the bridge logged an error for each of the 17 changes, but one after another,
+On 2026-12-30, with `a2609f4`:
+
+| Tested | Result |
+| --- | --- |
+| Lights Pico unplugged, about 14:50 | All three tiles showed **No Response**, without a slider to drag |
+| Plugged in again, about 14:53 | **Failed.** The bridge had all levels at 14:53:00, but the tiles still showed **No Response** at 14:55, after the Home app was closed and opened again. No level had changed, so the bridge had not told the app. It does now; whether that clears the tiles on an iPhone is not tested yet |
+
+In the failed test of 2026-12-29 the bridge logged an error for each of the 17 changes, but one after another,
 3 seconds each. In a replay on a computer the seventh error of a drag came after 21 seconds, and
 the app's next look at the tile had to wait for it too. Now all of them come after 3 seconds, and
 opening the app checks the connection. Opening the app was retested at 19:28; the bridge noticed the
 outage from the app's own reading, not from the 5-minute poll.
 
-**Not tested on the real lights yet:** dragging a slider while the Pico is unplugged, with the fix
+**Not tested on the real lights yet:** the tiles coming back by themselves after an outage in which
+no level changed; dragging a slider while the Pico is unplugged, with the fix
 (what the iPhone shows after an error is up to the Home app); the quicker answer to an iPhone that
 reconnects while the lights are offline, added after the retest; changes at the wall for loads 1 and 2, the LMDI-100
 losing its power, and a light coming back on at its last brightness after a restart. The automatic
@@ -341,6 +351,9 @@ switched it. What the log shows:
 - **Unlikely:** a stray signal from the Pico or its converter losing power. It would have to form a whole
   `LOAD 1 100` command with its line end. In the outage before, with the room vacant, all three
   loads were still at 0 afterwards. The serial line itself was not measured.
+- **Seen again on 2026-12-30, with the Pico connected:** at 14:49:42 a motion sensor reported the room
+  occupied, and in the same second loads 1 and 2 began to rise, to 100 and 26. The bridge had sent no `LOAD`
+  command that day. The Pico was unplugged only after that. This supports the motion sensor as the cause.
 
 To tell them apart, with the Pico plugged in and left alone: switch all lights off, leave the room until
 it is reported vacant, then walk in without touching a switch or the app. If the Kitchen light comes

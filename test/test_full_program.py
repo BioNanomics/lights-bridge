@@ -82,6 +82,7 @@ class Phone:
     def __init__(self, driver):
         from pyhap.hap_crypto import HAPCrypto
         self.answers = []   # (seconds since the first request, body), in the order they came
+        self.events = []    # (aid, iid, value) the bridge sent without being asked
         self.first = None
         self.sock = socket.create_connection((driver.state.address, driver.state.port), 5)
         port = self.sock.getsockname()[1]
@@ -128,7 +129,9 @@ class Phone:
                 if len(rest) < size:
                     break
                 body, buf = rest[:size], rest[size:]
-                if not head.startswith(b'EVENT'):
+                if head.startswith(b'EVENT'):
+                    self.events += [(c['aid'], c['iid'], c['value']) for c in json.loads(body)['characteristics']]
+                else:
                     self.answers.append((time.monotonic() - self.first, json.loads(body) if body else None))
 
 
@@ -337,6 +340,36 @@ class FullProgram(unittest.TestCase):
         self.assertEqual(self.room.commands[:2], ['STATUS LOAD', 'GETLOAD 1&2&3'])
         self.room.keyboard('switch 3 20')
         self.assertTrue(self.shows(3, True, 20), 'subscribed again')
+
+    def test_the_home_app_is_told_when_the_pico_is_back_and_nothing_changed(self):
+        # 2026-12-30, 14:53:00: the Pico was back with the same levels as before, so the
+        # bridge sent nothing, and the tiles still showed No Response at 14:55.
+        self.start()
+        self.room.keyboard('switch 1 100')
+        self.room.keyboard('switch 2 26')
+        self.assertTrue(self.shows(1, True, 100) and self.shows(2, True, 26))
+        phone = self.phone()
+        chars = [tuple(map(int, i.split('.'))) for i in self.ids(1, 2, 3).split(',')]
+        phone.send('PUT', '/characteristics', {'characteristics': [
+            {'aid': aid, 'iid': iid, 'ev': True} for aid, iid in chars]})
+        self.room.keyboard('unplug')
+        time.sleep(2 * lb.FRESH_S)
+        phone.send('GET', f'/characteristics?id={self.ids(1, 2, 3)}')
+        self.assertTrue(wait_for(lambda: len(phone.answers) == 2))
+        self.assertEqual([c['status'] for c in phone.answers[1][1]['characteristics']], [NO_RESPONSE] * 6)
+        phone.events.clear()
+        self.room.keyboard('plug')
+        levels = [True, 100, True, 26, False, 100]
+        now = {(*char, value) for char, value in zip(chars, levels)}
+        self.assertTrue(wait_for(lambda: set(phone.events) >= now, 4), f'told only {phone.events}')
+        self.assertEqual(set(phone.events), now)
+        # Once is enough: the next answer with the same levels is not sent on.
+        time.sleep(2 * lb.FRESH_S)
+        phone.events.clear()
+        phone.send('GET', f'/characteristics?id={self.ids(1, 2, 3)}')
+        self.assertTrue(wait_for(lambda: len(phone.answers) == 3))
+        time.sleep(0.6)
+        self.assertEqual(phone.events, [])
 
     def test_the_poll_finds_a_change_whose_message_was_lost(self):
         self.start(poll=1)

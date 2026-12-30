@@ -205,6 +205,7 @@ class LmdiLine:
         self.target = None
         self.last = 0.0
         self.answering = True
+        self.losses = 0              # how often the LMDI-100 stopped answering
         self.heard_at = float('-inf')
         self.on_change = lambda: None
         self.waiting = []            # (start of the answer, Event) per request
@@ -262,6 +263,7 @@ class LmdiLine:
     def _lost(self):
         if self.answering:
             self.answering = False
+            self.losses += 1
             self.on_change()
 
     def _heard(self, text):
@@ -426,6 +428,7 @@ def build_driver(settings, line):
             self.load = load
             self.dim = saved.get(load)   # the level On goes back to
             self.last_sent = (None, 0.0)
+            self.losses_told = line.losses
             self.set_info_service(manufacturer='Wattstopper (DLM)', model='LMDI-100 load',
                                   serial_number=f'load-{load}')
             svc = self.add_preload_service('Lightbulb', chars=['Brightness'])
@@ -473,6 +476,13 @@ def build_driver(settings, line):
                 saved.set(self.load, self.dim)
             if self.on.get_value() != (level > 0):
                 self.on.set_value(level > 0)
+            if line.answering and self.losses_told != line.losses:
+                # The first level after an outage. set_value tells the Home app only about
+                # a value that changed, so with the same level as before it would hear
+                # nothing and could keep showing "No Response". Tell it anyway, once.
+                self.losses_told = line.losses
+                self.on.notify()
+                self.brightness.notify()
 
     driver = AccessoryDriver(port=settings['hap_port'], persist_file=settings['state_file'])
     bridge = Bridge(driver, 'Lights')
