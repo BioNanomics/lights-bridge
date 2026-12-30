@@ -303,17 +303,49 @@ connected to the LMDI-100.
 | Restart of the service | Same levels, no new pairing |
 | Lights Pico unplugged, about 18:05, no change made in the app | All three tiles showed **No Response**, after the 5-minute poll had noticed |
 | Lights Pico unplugged, about 19:13, lights changed in the app | **Failed.** The tiles first showed the old levels without a warning. After a slider drag, Living stayed at 100 % and kept loading, without **No Response** |
-| Lights Pico plugged in again | All three tiles come back, with a change made at the wall meanwhile (Living) |
+| Lights Pico plugged in again, about 18:30 | All three tiles come back, with a change made at the wall meanwhile (Living) |
+| Retest with the fix (`d48c796`), about 19:28: lights Pico unplugged, no change made in the app | The Home app showed **No Response** |
 
 In the failed test the bridge logged an error for each of the 17 changes, but one after another,
 3 seconds each. In a replay on a computer the seventh error of a drag came after 21 seconds, and
 the app's next look at the tile had to wait for it too. Now all of them come after 3 seconds, and
-opening the app checks the connection. **This fix is not tested on the real lights yet**, and what
-the iPhone shows after an error is up to the Home app.
+opening the app checks the connection. Opening the app was retested at 19:28; the bridge noticed the
+outage from the app's own reading, not from the 5-minute poll.
 
-**Also not tested on the real lights yet:** changes at the wall for loads 1 and 2, the LMDI-100
+**Not tested on the real lights yet:** dragging a slider while the Pico is unplugged, with the fix
+(what the iPhone shows after an error is up to the Home app); the quicker answer to an iPhone that
+reconnects while the lights are offline, added after the retest; changes at the wall for loads 1 and 2, the LMDI-100
 losing its power, and a light coming back on at its last brightness after a restart. The automatic
 tests cover these with the simulated LMDI-100.
+
+### Open question: the kitchen lights came on by themselves
+
+In the 19:28 retest the Kitchen light (load 1) came on when the Pico was switched off. Nobody had
+switched it. What the log shows:
+
+| Time | Log |
+| --- | --- |
+| 19:05:09 | The room is reported vacant. Loads 1 and 2 go from 100 to 0 within 2 seconds, without a command |
+| 19:28:18 | Loads 1, 2 and 3 are all at 0 |
+| 19:28:21 | The Home app sets load 2 (Kitchen Island) to 1, then 26. The last `LOAD` command before the outage |
+| 19:28:26 | Both motion sensors report occupied, and the room goes from vacant to occupied |
+| 19:28:42 | First command without an answer, so the Pico lost power between 19:28:26 and here |
+| 19:30:39 | The Pico is back. Load 1 is at 100, load 2 at 26, load 3 at 0 |
+
+- **Known:** the bridge sent no command for load 1, and no wall button press was logged. The moment load 1
+  came on is not in the log.
+- **Most likely, not proven:** the DLM room switches the Kitchen light on when the room becomes
+  occupied, just as it switched the lights off when it became vacant. This was the only change from
+  vacant to occupied in the log that day, so there is nothing to compare it with. The room's
+  DLM settings were not checked.
+- **Unlikely:** a stray signal from the Pico or its converter losing power. It would have to form a whole
+  `LOAD 1 100` command with its line end. In the outage before, with the room vacant, all three
+  loads were still at 0 afterwards. The serial line itself was not measured.
+
+To tell them apart, with the Pico plugged in and left alone: switch all lights off, leave the room until
+it is reported vacant, then walk in without touching a switch or the app. If the Kitchen light comes
+on, it is the motion sensor. Then switch the lights off and unplug the Pico while the room is still
+occupied: if a light comes on only then, suspect a stray signal.
 
 ## Security
 

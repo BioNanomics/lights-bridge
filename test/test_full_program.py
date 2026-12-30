@@ -294,6 +294,24 @@ class FullProgram(unittest.TestCase):
         self.assertEqual([c.get('status') for c in body['characteristics']], [NO_RESPONSE] * 6)
         self.assertLess(seconds, 2 * lb.REPLY_S, 'all six values wait for one question')
 
+    def test_an_iphone_that_reconnects_while_offline_gets_its_answer_at_once(self):
+        # 2026-12-29, 19:30:02: a new connection reads the whole list of lights, and the
+        # library asks for those values even while the lights are known to be offline.
+        self.start()
+        phone = self.phone()
+        self.room.keyboard('unplug')
+        self.write(1, On=True)
+        time.sleep(2 * lb.FRESH_S)
+        sent = []
+        real = lb.LmdiLine.send
+        with mock.patch.object(lb.LmdiLine, 'send', lambda line, data: (sent.append(data), real(line, data))):
+            phone.send('GET', '/accessories')
+            self.assertTrue(wait_for(lambda: phone.answers))
+        seconds, body = phone.answers[0]
+        self.assertEqual(len(body['accessories']), 4, 'the bridge and its three lights')
+        self.assertLess(seconds, lb.REPLY_S / 2)
+        self.assertNotIn(b'GETLOAD 1&2&3\r', sent)
+
     def test_opening_the_home_app_asks_once_and_shows_the_levels(self):
         self.start()
         self.write(2, On=True, Brightness=30)

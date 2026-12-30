@@ -370,13 +370,13 @@ def build_driver(settings, line):
     saved = Brightness(os.path.join(os.path.dirname(settings['state_file']), 'lights-brightness.json'))
 
     class Reads(CharacteristicDelegate):
-        """The Home app's reads. The library runs them only while line.answering."""
+        """The Home app's reads."""
 
         def __init__(self):
             self.asking = None
 
         async def on_get(self, context):
-            if self.asking or time.monotonic() - line.heard_at > FRESH_S:
+            if line.answering and (self.asking or time.monotonic() - line.heard_at > FRESH_S):
                 # One question for all the values of all the lights that are being read.
                 if not self.asking:
                     self.asking = asyncio.ensure_future(self.ask())
