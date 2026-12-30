@@ -225,9 +225,12 @@ the levels 20 seconds later, it does so again, at most four times in all. The pa
 HomeKit's config number do not change. The log says who read the lights and what they got:
 `sudo journalctl -u lights-bridge.service | grep "read the lights"`.
 
-The app is told that a change is done only after the LMDI-100 has acknowledged it. That shows that the command
-arrived, not that the light followed; see the known problem under [Test status](#test-status). A change the bridge
-cannot pass on, or does not understand, is an error. The log has every change to a light, what was
+The app is told that a change is done only when the LMDI-100 reports the new level. An acknowledgement is not enough:
+a `LOAD` sent while the LMDI-100 was still reporting its levels after a `GETLOAD` was acknowledged and had no
+effect. So a change waits for the end of that report. If the new level is not reported within 1.5 seconds, the bridge asks for it
+with `GETLOAD`, and sends the change once more if the light has not moved. It does not send it again when a newer change
+has come or the light was changed at the wall. A change that did not happen, or that the bridge does not understand, is an error.
+The log has every change to a light, what was
 asked for and what became of it: `sudo journalctl -u lights-bridge.service | grep " set "`.
 
 The bridge holds the port open to read these, and opens it again when PtyServer
@@ -313,8 +316,8 @@ connected to the LMDI-100.
 
 ## Test status
 
-The program in this version is the one from `51783cb`. The tables name the version that each test was made with, so a
-**Failed** for an older one shows why the next was needed.
+The newest program is `0f7f8c6`. It has been tested with simulated lights only. The tables name the version that each
+test on the real lights was made with, so a **Failed** for an older one shows why the next was needed.
 
 **Real LMDI-100** (firmware 1.20, loads 1, 2 and 3), from an iPhone, on 2026-12-29:
 
@@ -353,7 +356,7 @@ On 2026-12-30:
 | `51783cb`: all three tiles tapped off and on, 18:39 to 18:40 | **Works.** Each light went off, and came back at its last brightness: 51, 96 and 58 % |
 | `51783cb`: unplugged at about 18:44, iPhone connected, Living tapped off and its slider dragged to 0 % | **Works.** The slider went back to 58 %, the real level, and all tiles showed **No Response**. All 9 changes got an error and the lights stayed on. The bridge disconnected the iPhone at 18:44:20, and it was back within a second |
 | `51783cb`: plugged in again, bridge ready at 18:45:09 | **Works.** The iPhone read all three lights without an error 3 seconds later: 51, 96 and 58 % |
-| `51783cb`: all three tiles tapped off and on after that, 18:46 | **Works, but Living needed a second tap to go off**, see the known problem below |
+| `51783cb`: all three tiles tapped off and on after that, 18:46 | **Works, but Living needed a second tap to go off**. That is what `0f7f8c6` fixes, see below |
 
 `73cbbdc` sent the levels to the open app when the Pico was back, which did not help. `a075c8d` made the
 app connect and read again: that works when the Pico is lost, not when it is back. `34b94c1` also
@@ -371,15 +374,17 @@ the app's next look at the tile had to wait for it too. Now all of them come aft
 opening the app checks the connection. Opening the app was retested at 19:28; the bridge noticed the
 outage from the app's own reading, not from the 5-minute poll.
 
-**Known problem: a tap right after opening the app can be lost.** On 2026-12-30 at 18:46:03 the iPhone connected,
-the bridge asked for all levels, and Living was tapped off in the same second. The LMDI-100 acknowledged
-`LOAD 3 0`, but then reported Living at 58 still. A second tap 3 seconds later worked. It is the only one of 180
-acknowledged commands in the log that had no effect, and the only one that was sent while the LMDI-100 was still reporting levels.
-So that is the likely cause, not a proven one. The app was told that the change was done; the bridge does not
-check the level afterwards or send the command again.
+**A tap right after opening the app could be lost: fixed in `0f7f8c6`, tested with simulated lights only.** On 2026-12-30 at
+18:46:03 the iPhone connected, the bridge asked for all levels, and Living was tapped off in the same second. The LMDI-100
+acknowledged `LOAD 3 0`, but reported Living at 58 after that, and the app was told that the change was done. A second tap
+3 seconds later worked. It was the only one of 180 acknowledged commands in the log without effect, and the only one sent while the
+LMDI-100 was still reporting levels. So that is the likely cause; why the LMDI-100 does it is not known. The
+simulated LMDI-100 now does the same, and with it the old program loses the tap and the new one does not.
 
 **Still open on the real lights:**
 
+- Everything `0f7f8c6` changed: a tap right after opening the app, and taps, sliders and the unplug test once more,
+  because every change now waits for the reported level.
 - Changes at the wall compared with the tiles for Kitchen and Kitchen Island (loads 1 and 2).
 - Scenes that switch several lights.
 - The LMDI-100 losing its power.
