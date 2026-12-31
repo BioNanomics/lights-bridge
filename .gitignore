@@ -4,3 +4,5 @@ __pycache__/
 .DS_Store
 # These hold a bridge's private key.
 *.state
+# Made by test/try-web-ui.sh; holds a login.
+.try-web-ui/

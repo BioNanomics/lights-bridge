@@ -196,6 +196,7 @@ After editing the `Light.` lines: `sudo systemctl restart lights-bridge.service`
 
 A page on a phone that controls the lights of one workplace, without the Home app. Each light has an on/off
 button and a brightness slider. It is off until you set it up, and has been **tested with simulated lights only**.
+You can [try it that way](#try-the-web-ui) on your own computer.
 
 Each workplace has one username and password, shared by whoever works there, and its own list of lights.
 
@@ -343,23 +344,15 @@ connections, allow it, or the iPhone cannot reach the bridge.
 
 ### Try the web UI
 
-This needs no iPhone and no pairing. Add these lines to `/tmp/lights-sim/config.yaml`:
+This needs no iPhone and no pairing. One command sets it up, asks you to choose a login, starts the simulated
+lights and the bridge, and opens the page:
 
 ```bash
-cat >> /tmp/lights-sim/config.yaml <<'EOF'
-WebPort: 8443
-Workplace.desk-1: Living, Kitchen Island, Kitchen
-EOF
+bash test/try-web-ui.sh
 ```
 
-Choose a username and password, then start the two programs as above:
-
-```bash
-/tmp/lights-sim/venv/bin/python src/lights_bridge.py --config /tmp/lights-sim/config.yaml --set-login desk-1
-```
-
-Open <http://localhost:8443/w/desk-1> on the same computer. Without a certificate it cannot be opened from
-another device.
+It tells you what to type to play the room: a wall switch, or the Pico unplugged and plugged in again.
+Control-C stops everything. Without a certificate the page cannot be opened from another device.
 
 ## Check it on the real lights
 
