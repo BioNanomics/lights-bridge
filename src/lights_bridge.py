@@ -44,6 +44,7 @@ Configuration lives in config.yaml (flat `key: value`, read by bridge_config):
     HomeKitPort: 51827                  # optional
     StateFile: /var/lib/lights-bridge/lights-bridge.state   # optional
     PollSeconds: 30                     # optional, 0: only ask when connecting
+    WebPort: 8443                       # optional: the web UI, see web_ui.py
 
 Run:  python lights_bridge.py --config config.yaml
 The first start prints the setup code to type into the Home app.
@@ -62,6 +63,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bridge_config  # noqa: E402
+import web_ui  # noqa: E402
 
 log = logging.getLogger('lights_bridge')
 
@@ -222,6 +224,44 @@ def bridge_settings(cfg):
         'hap_port': whole_number(cfg, 'HomeKitPort', 51827, 1, 65535),
         'state_file': state_file,
         'poll_s': whole_number(cfg, 'PollSeconds', 30, 0, 86400),
+        'web': web_settings(cfg, lights, os.path.dirname(state_file)),
+    }
+
+
+def web_settings(cfg, lights, state_dir):
+    """The settings of the web UI, or None without WebPort."""
+    workplaces = {}
+    by_name = dict(lights)
+    for key, value in cfg.items():
+        if not key.startswith('Workplace.'):
+            continue
+        workplace = key[len('Workplace.'):].strip()
+        if not web_ui.WORKPLACE.fullmatch(workplace):
+            raise ValueError(f'{key}: a workplace name has only a-z, 0-9 and "-", 40 at most')
+        names = [name.strip() for name in str(value).split(',')]
+        for name in names:
+            if name not in by_name:
+                raise ValueError(f'{key}: there is no light {name!r}; the lights are {", ".join(by_name)}')
+        if len(set(names)) < len(names):
+            raise ValueError(f'{key}: a light is listed twice')
+        workplaces[workplace] = [(name, by_name[name]) for name in names]
+    if 'WebPort' not in cfg:
+        return None
+    port = whole_number(cfg, 'WebPort', None, 1024, 65535)
+    if port == whole_number(cfg, 'HomeKitPort', 51827, 1, 65535):
+        raise ValueError('WebPort: is the same as HomeKitPort')
+    if not workplaces:
+        raise ValueError('WebPort: needs a workplace: add a line like  Workplace.desk-1: Kitchen')
+    cert, key = cfg.get('WebCert'), cfg.get('WebKey')
+    if bool(cert) != bool(key):
+        raise ValueError('WebCert and WebKey: set both, or neither')
+    return {
+        'port': port,
+        'cert': str(cert) if cert else None,
+        'key': str(key) if key else None,
+        'hours': whole_number(cfg, 'WebSignInHours', 12, 1, 720),
+        'workplaces': workplaces,
+        'logins_file': os.path.join(state_dir, 'web-logins.json'),
     }
 
 
@@ -575,7 +615,7 @@ def build_driver(settings, line, apps=None):
             return line.answering
 
         async def change(self, values, who):
-            """Set the light, and return when it is done.
+            """Set the light, for the Home app and the web UI alike, and return when it is done.
 
             values has 'On', 'Brightness' or both. Raises ValueError for a change that is not
             understood, OSError if the LMDI-100 is lost, NotDone if the light did not follow.
@@ -652,6 +692,7 @@ def build_driver(settings, line, apps=None):
                 for c in unknown]}
 
     driver = Driver(port=settings['hap_port'], persist_file=settings['state_file'])
+    driver.refresh = reads.refresh   # for the web UI
     apps.driver = driver
     bridge = Bridge(driver, 'Lights')
     bridge.set_info_service(manufacturer='BioNanomics', model='Lights bridge')
@@ -662,6 +703,38 @@ def build_driver(settings, line, apps=None):
         lights.append(light)
     driver.add_accessory(bridge)
     return driver, lights
+
+
+class WebLights:
+    """What the web UI can do with the lights. Runs on the HomeKit event loop, and changes
+    a light the same way as the Home app does, so the two take turns."""
+
+    def __init__(self, line, lights, refresh):
+        self.line = line
+        self.by_load = {light.load: light for light in lights}
+        self.refresh = refresh
+
+    async def levels(self, ask=False):
+        """{load: the level that the LMDI-100 reported last, None if not known}, or None
+        while it does not answer. ask: ask it first if it has been silent for a while."""
+        if ask:
+            await self.refresh()
+        if not self.line.answering:
+            return None
+        known = {load: self.line.levels.get(load, UNKNOWN_LEVEL) for load in self.by_load}
+        return {load: level if level <= 100 else None for load, level in known.items()}
+
+    async def change(self, load, values, who):
+        """None when it is done, else what went wrong: 'lost', 'replaced' or 'not done'."""
+        try:
+            await self.by_load[load].change(values, who)
+        except OSError:
+            return 'lost'
+        except Replaced:
+            return 'replaced'
+        except NotDone:
+            return 'not done'
+        return None
 
 
 def host_of(client_addr):
@@ -842,6 +915,8 @@ def main(argv=None):
     ap.add_argument('--config', default='/opt/lights-bridge/config.yaml')
     ap.add_argument('--check', action='store_true',
                     help='check the config, print the serial port it names, and exit')
+    ap.add_argument('--set-login', metavar='WORKPLACE',
+                    help='ask for the username and password of a workplace in the web UI, and exit')
     args = ap.parse_args(argv)
     try:
         settings = bridge_settings(bridge_config.load(args.config))
@@ -851,6 +926,8 @@ def main(argv=None):
     if args.check:
         print(settings['port'])
         return 0
+    if args.set_login:
+        return web_ui.set_login(settings['web'], args.set_login)
     line = LmdiLine(settings['port'])
     apps = HomeApps()
     driver, lights = build_driver(settings, line, apps)
@@ -867,11 +944,15 @@ def main(argv=None):
     stop = threading.Event()
     threading.Thread(target=line.run, args=(stop,), daemon=True).start()
     threading.Thread(target=feedback.ask_loop, args=(settings['poll_s'], stop), daemon=True).start()
+    web = web_ui.start(settings['web'], WebLights(line, lights, driver.refresh), driver.loop)
     signal.signal(signal.SIGTERM, driver.signal_handler)
     driver.start()
     stop.set()
     feedback.wake.set()
     line.close()
+    if web:
+        web.shutdown()
+        web.server_close()
     return 0
 
 

@@ -1,26 +1,29 @@
-# Plan: a web UI to control the lights
+# Web UI to control the lights
 
-**Status: plan only.** Nothing is built yet. The sign-in details are still to be decided.
+**Status: first version built, tested with simulated lights only.** How to set it up and how it behaves is in the
+[README](../README.md#web-ui).
 
 ## The idea
 
-1. A person at a workplace scans a code there, and the UI opens.
-2. They sign in with a username and password. Only someone who is signed in can use the UI.
-3. They can then control only the lights in front of them: up and down.
+1. A person at a workplace scans a code there, and the UI opens on their phone.
+2. They sign in with the username and password of that workplace.
+3. They can then control only the lights of that workplace.
 
-## Two parts, one UI
+## Decided
 
-The plan is one UI for both the lights and the blinds. This repository covers the lights part. The blinds part is in [blinds-bridge](https://github.com/BioNanomics/blinds-bridge).
+- One login per workplace, not per person.
+- The first workplace controls all three lights, in this order: Living, Kitchen Island, Kitchen.
+- Each light has an on/off button and a brightness slider.
+- Which lights belong to which workplace is a setting in `config.yaml`.
+- The UI runs on the Pi, inside the bridge for the Home app: only one program can use the lights port.
+- Passwords are set on the machine itself and kept only as a hash.
 
-It builds on [PR 1](https://github.com/BioNanomics/lights-bridge/pull/1), which is not merged yet.
+## Still open
 
-## Open questions
-
-To be decided before the work starts:
-
-1. Sign-in: does each person get their own username and password, or does each workplace have one? Who creates them, and where are they kept?
-2. Which lights belong to which workplace, and who sets that up?
-3. How long does someone stay signed in, and can they still control the lights after they have left the workplace?
-4. Where does the shared UI run, and which repository holds the part that both use?
-5. What do up and down do for the lights: brighter and dimmer in steps, or on and off?
-6. Only one program can use the lights port at a time, and the bridge for the Home app already does. How do changes from the UI get to the lights?
+1. The certificate. One made on the Pi works without anything else, but phones show a warning. One without a warning
+   needs a domain name, or a certificate authority installed on the phones.
+2. The address in the code at the workplace. It must stay the same, and the phones must be able to reach the Pi.
+3. How long a sign-in lasts (12 hours now), and whether it should end when someone leaves the workplace. It does not now.
+4. Who chooses and changes the passwords.
+5. The blinds. The plan is one UI for both, and [blinds-bridge](https://github.com/BioNanomics/blinds-bridge) is a
+   separate program. Where the shared UI runs, and which repository holds it, is not decided.

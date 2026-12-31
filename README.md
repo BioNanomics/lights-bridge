@@ -192,11 +192,60 @@ The Home app knows each light by its **load id**, so reordering or renaming
 lines keeps its room and settings; changing a load id makes it a new light.
 After editing the `Light.` lines: `sudo systemctl restart lights-bridge.service`.
 
+## Web UI
+
+A page on a phone that controls the lights of one workplace, without the Home app. Each light has an on/off
+button and a brightness slider. It is off until you set it up, and has been **tested with simulated lights only**.
+
+Each workplace has one username and password, shared by whoever works there, and its own list of lights.
+
+1. Make a certificate, so that the password is encrypted on the WiFi. Replace `NAME` with the name of the Pi:
+   ```bash
+   sudo openssl req -x509 -newkey rsa:2048 -nodes -days 825 -subj "/CN=NAME.local" \
+     -addext "subjectAltName=DNS:NAME.local" \
+     -keyout /opt/lights-bridge/web.key -out /opt/lights-bridge/web.crt
+   sudo chown root:lights-bridge /opt/lights-bridge/web.key
+   sudo chmod 640 /opt/lights-bridge/web.key
+   ```
+   Phones warn about a certificate made like this, because nobody they know has signed it. One from a
+   certificate authority that the phones trust gives no warning.
+2. Add to `/opt/lights-bridge/config.yaml`:
+   ```yaml
+   WebPort: 8443
+   WebCert: /opt/lights-bridge/web.crt
+   WebKey: /opt/lights-bridge/web.key
+   Workplace.desk-1: Living, Kitchen Island, Kitchen
+   ```
+   The names are those of the `Light.` lines, in the order to show them. One line per workplace.
+3. Start it, then choose the username and password. Setting them again later replaces them, at
+   once, and signs everybody out at that workplace:
+   ```bash
+   sudo ./install.sh
+   sudo ./install.sh login desk-1
+   sudo ./install.sh doctor
+   ```
+4. Make a QR code of the address `https://NAME.local:8443/w/desk-1`, for example with
+   `qrencode -o desk-1.png "https://NAME.local:8443/w/desk-1"`, and put it at the workplace. The code holds
+   only the address, no password.
+
+How it behaves:
+
+- It is part of the bridge, because only one program can use the lights port. The Home app and the web UI
+  change a light in the same way and take turns; the newest change wins. Each shows what the other did.
+- It shows the level that the LMDI-100 reports. If a change was not confirmed it shows an error, and when the
+  lights do not answer, **No Response**.
+- Every request is checked on the Pi: is it signed in, and is the light one of that workplace.
+- A sign-in lasts 12 hours (`WebSignInHours`), also after the person has left the workplace, as long as the phone can
+  still reach the Pi. A restart of the bridge signs everybody out.
+- After 5 wrong tries from one device, or 30 at one workplace, signing in is refused until 15 minutes after the
+  first of them. That includes the right password. Whoever is signed in already is not affected.
+- If it cannot start, for example because of the certificate, the Home app bridge runs without it and the log says why.
+
 ## What the bridge sends and reads
 
 | | Line | When |
 |---|---|---|
-| sends | `LOAD <load> <level>\r` | a light switched or dimmed in the Home app (0 = off). On goes back to the light's last brightness, 100 the first time |
+| sends | `LOAD <load> <level>\r` | a light switched or dimmed in the Home app or the web UI (0 = off). On goes back to the light's last brightness, 100 the first time |
 | sends | `STATUS LOAD\r` | every time the port opens, after `S:ONLINE`, and when the LMDI-100 answers again after a break: subscribe to level changes |
 | sends | `GETLOAD 1&2&3\r` | the same times, every `PollSeconds`, and when the Home app reads the lights after 10 seconds without a word from the LMDI-100 |
 | reads | `R:GETLOAD <load> <level>` | the answer to GETLOAD, one line per load |
@@ -291,6 +340,26 @@ switch, `online` for an LMDI-100 that restarted, or `unplug` and `plug` for a
 Pico that goes offline and comes back. Remove **Lights** from the
 Home app when done. If macOS asks whether Python may accept incoming
 connections, allow it, or the iPhone cannot reach the bridge.
+
+### Try the web UI
+
+This needs no iPhone and no pairing. Add these lines to `/tmp/lights-sim/config.yaml`:
+
+```bash
+cat >> /tmp/lights-sim/config.yaml <<'EOF'
+WebPort: 8443
+Workplace.desk-1: Living, Kitchen Island, Kitchen
+EOF
+```
+
+Choose a username and password, then start the two programs as above:
+
+```bash
+/tmp/lights-sim/venv/bin/python src/lights_bridge.py --config /tmp/lights-sim/config.yaml --set-login desk-1
+```
+
+Open <http://localhost:8443/w/desk-1> on the same computer. Without a certificate it cannot be opened from
+another device.
 
 ## Check it on the real lights
 
@@ -441,6 +510,9 @@ occupied: if a light comes on only then, suspect a stray signal.
   except `/var/lib/lights-bridge`. It joins the group that owns the serial port.
 - It listens on TCP 51827 for the Home app; HomeKit encrypts and authenticates
   that traffic itself.
+- The web UI, if it is set up, listens on `WebPort`: encrypted with HTTPS, or without a certificate only on the
+  computer itself. Passwords are kept only as salted scrypt hashes, in `/var/lib/lights-bridge/web-logins.json`
+  (0600; `doctor` checks). Anyone who has a workplace's password can use it from anywhere on the network.
 
 ## Development
 

@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Lights</title>
+<link rel="stylesheet" href="/ui.css">
+<script src="/ui.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Lights</h1>
+    <button id="logout" type="button" hidden>Sign out</button>
+  </header>
+  <p id="message" role="alert" hidden></p>
+  <form id="login" hidden>
+    <label>Username
+      <input id="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required>
+    </label>
+    <label>Password
+      <input id="password" type="password" autocomplete="current-password" required>
+    </label>
+    <button type="submit">Sign in</button>
+  </form>
+  <ul id="lights" hidden></ul>
+  <noscript>This page needs JavaScript.</noscript>
+</main>
+<template id="light">
+  <li>
+    <div class="row">
+      <span><strong class="name"></strong><span class="level"></span></span>
+      <button class="power" type="button"></button>
+    </div>
+    <input class="slider" type="range" min="0" max="100" step="1">
+  </li>
+</template>
+</body>
+</html>
