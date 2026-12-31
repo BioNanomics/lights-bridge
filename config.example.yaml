@@ -18,3 +18,14 @@ Port: /opt/remote-serial-pico/ports/Lights_pico
 # is noticed about 20 seconds after the first of these that gets no answer.
 # HomeKitPort: 51827
 # PollSeconds: 30
+
+# Optional: the web UI, a page on a phone for the lights of one workplace. It is off
+# without WebPort. WebCert and WebKey encrypt it (HTTPS); without them it can only be
+# opened on this computer. See "Web UI" in README.md, also for setting the login.
+# WebPort: 8443
+# WebCert: /opt/lights-bridge/web.crt
+# WebKey: /opt/lights-bridge/web.key
+# How long a sign-in lasts:
+# WebSignInHours: 12
+# One line per workplace (a-z, 0-9 and "-"): its lights, in the order to show them.
+# Workplace.desk-1: Living, Kitchen Island, Kitchen

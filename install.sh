@@ -3,7 +3,8 @@
 #
 #   sudo ./install.sh             install or update; safe to run again
 #   sudo ./install.sh doctor      check the installation
-#   sudo ./install.sh uninstall   remove the service and program, keep config and pairing
+#   sudo ./install.sh login NAME  set the username and password of a workplace in the web UI
+#   sudo ./install.sh uninstall   remove the service and program, keep config, pairing and logins
 set -euo pipefail
 
 NAME=lights-bridge
@@ -77,9 +78,10 @@ do_install() {
         apt-get update -q && apt-get install -yq python3-venv
     fi
     id "$NAME" >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir "$STATE" --shell /usr/sbin/nologin "$NAME"
-    install -d -o root -g root -m 755 "$ROOT" "$ROOT/app"
+    install -d -o root -g root -m 755 "$ROOT" "$ROOT/app" "$ROOT/app/web"
     install -d -o "$NAME" -g "$NAME" -m 700 "$STATE"
     install -o root -g root -m 644 "$HERE"/src/*.py "$ROOT/app/"
+    install -o root -g root -m 644 "$HERE"/src/web/* "$ROOT/app/web/"
     [ -x "$PY" ] || python3 -m venv "$ROOT/venv"
     [ "$(hap_version)" = "$HAP" ] || "$ROOT/venv/bin/pip" install -q -r "$HERE/requirements.txt"
     if [ ! -e "$CONFIG" ]; then
@@ -102,7 +104,7 @@ do_install() {
 }
 
 do_doctor() {
-    local bad=0 port v mode
+    local bad=0 port v mode web
     ok()  { echo "OK    $*"; }
     nok() { echo "FAIL  $*"; bad=1; }
     v=$(hap_version)
@@ -122,7 +124,24 @@ do_doctor() {
         mode=$(stat -c '%a %U' "$STATE/$NAME.state")
         if [ "$mode" = "600 $NAME" ]; then ok "pairing file private"; else nok "pairing file is '$mode', expected '600 $NAME'"; fi
     fi
+    web=$(sed -n 's/^WebPort:[[:space:]]*\([0-9]*\)[[:space:]]*$/\1/p' "$CONFIG" 2>/dev/null || true)
+    if [ -n "$web" ]; then
+        if [ -n "$(ss -Hltn "sport = :$web")" ]; then ok "web UI on port $web"; else nok "web UI not running on port $web: sudo journalctl -u $NAME.service | grep web"; fi
+        if [ -e "$STATE/web-logins.json" ]; then
+            mode=$(stat -c '%a %U' "$STATE/web-logins.json")
+            if [ "$mode" = "600 $NAME" ]; then ok "web logins private"; else nok "web logins file is '$mode', expected '600 $NAME'"; fi
+        else
+            nok "web UI has no login yet: sudo ./install.sh login <workplace>"
+        fi
+    fi
     return $bad
+}
+
+# As the service user, so that the service can read what is written.
+do_login() {
+    [ -n "$1" ] || die "usage: sudo ./install.sh login <workplace>"
+    [ -e "$MAIN" ] || die "run sudo ./install.sh first"
+    runuser -u "$NAME" -- "$PY" "$MAIN" --config "$CONFIG" --set-login "$1"
 }
 
 do_uninstall() {
@@ -137,6 +156,7 @@ do_uninstall() {
 case ${1:-install} in
     install) do_install ;;
     doctor) do_doctor ;;
+    login) do_login "${2:-}" ;;
     uninstall) do_uninstall ;;
-    *) die "usage: sudo ./install.sh [install|doctor|uninstall]" ;;
+    *) die "usage: sudo ./install.sh [install|doctor|login <workplace>|uninstall]" ;;
 esac

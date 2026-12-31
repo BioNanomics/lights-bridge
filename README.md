@@ -2,7 +2,8 @@
 
 Control Wattstopper DLM lights from the Apple Home app on an iPhone. This program runs on
 a Raspberry Pi and appears in the Home app as **Lights**, with one tile per light.
-A change made at the wall shows in the Home app too.
+A change made at the wall shows in the Home app too. It can also serve a [web page](#web-ui)
+that controls the lights of one workplace.
 
 This repository is only the lights program. Carrying its commands over WiFi to the
 lights controller is the job of `remote-serial-pico-v2`, which you install first.
@@ -192,11 +193,62 @@ The Home app knows each light by its **load id**, so reordering or renaming
 lines keeps its room and settings; changing a load id makes it a new light.
 After editing the `Light.` lines: `sudo systemctl restart lights-bridge.service`.
 
+## Web UI
+
+A page on a phone that controls the lights of one workplace, without the Home app. Each light has an on/off
+button and a brightness slider. It is off until you set it up. It works with the real lights from a browser on a Mac;
+a phone has not been tried yet, see [Test status](#test-status). You can [try it with simulated
+lights](#try-the-web-ui) on your own computer.
+
+Each workplace has one username and password, shared by whoever works there, and its own list of lights.
+
+1. Make a certificate, so that the password is encrypted on the WiFi. Replace `NAME` with the name of the Pi:
+   ```bash
+   sudo openssl req -x509 -newkey rsa:2048 -nodes -days 825 -subj "/CN=NAME.local" \
+     -addext "subjectAltName=DNS:NAME.local" \
+     -keyout /opt/lights-bridge/web.key -out /opt/lights-bridge/web.crt
+   sudo chown root:lights-bridge /opt/lights-bridge/web.key
+   sudo chmod 640 /opt/lights-bridge/web.key
+   ```
+   Phones warn about a certificate made like this, because nobody they know has signed it. One from a
+   certificate authority that the phones trust gives no warning.
+2. Add to `/opt/lights-bridge/config.yaml`:
+   ```yaml
+   WebPort: 8443
+   WebCert: /opt/lights-bridge/web.crt
+   WebKey: /opt/lights-bridge/web.key
+   Workplace.desk-1: Living, Kitchen Island, Kitchen
+   ```
+   The names are those of the `Light.` lines, in the order to show them. One line per workplace.
+3. Start it, then choose the username and password. Setting them again later replaces them, at
+   once, and signs everybody out at that workplace:
+   ```bash
+   sudo ./install.sh
+   sudo ./install.sh login desk-1
+   sudo ./install.sh doctor
+   ```
+4. Make a QR code of the address `https://NAME.local:8443/w/desk-1`, for example with
+   `qrencode -o desk-1.png "https://NAME.local:8443/w/desk-1"` (`sudo apt install qrencode` if the Pi does not have
+   it), and put it at the workplace. The code holds only the address, no password.
+
+How it behaves:
+
+- It is part of the bridge, because only one program can use the lights port. The Home app and the web UI
+  change a light in the same way and take turns; the newest change wins. Each shows what the other did.
+- It shows the level that the LMDI-100 reports. If a change was not confirmed it shows an error, and when the
+  lights do not answer, **No Response**.
+- Every request is checked on the Pi: is it signed in, and is the light one of that workplace.
+- A sign-in lasts 12 hours (`WebSignInHours`), also after the person has left the workplace, as long as the phone can
+  still reach the Pi. A restart of the bridge signs everybody out.
+- After 5 wrong tries from one device, or 30 at one workplace, signing in is refused until 15 minutes after the
+  first of them. That includes the right password. Whoever is signed in already is not affected.
+- If it cannot start, for example because of the certificate, the Home app bridge runs without it and the log says why.
+
 ## What the bridge sends and reads
 
 | | Line | When |
 |---|---|---|
-| sends | `LOAD <load> <level>\r` | a light switched or dimmed in the Home app (0 = off). On goes back to the light's last brightness, 100 the first time |
+| sends | `LOAD <load> <level>\r` | a light switched or dimmed in the Home app or the web UI (0 = off). On goes back to the light's last brightness, 100 the first time |
 | sends | `STATUS LOAD\r` | every time the port opens, after `S:ONLINE`, and when the LMDI-100 answers again after a break: subscribe to level changes |
 | sends | `GETLOAD 1&2&3\r` | the same times, every `PollSeconds`, and when the Home app reads the lights after 10 seconds without a word from the LMDI-100 |
 | reads | `R:GETLOAD <load> <level>` | the answer to GETLOAD, one line per load |
@@ -292,6 +344,18 @@ Pico that goes offline and comes back. Remove **Lights** from the
 Home app when done. If macOS asks whether Python may accept incoming
 connections, allow it, or the iPhone cannot reach the bridge.
 
+### Try the web UI
+
+This needs no iPhone and no pairing. One command sets it up, asks you to choose a login, starts the simulated
+lights and the bridge, and opens the page:
+
+```bash
+bash test/try-web-ui.sh
+```
+
+It tells you what to type to play the room: a wall switch, or the Pico unplugged and plugged in again.
+Control-C stops everything. Without a certificate the page cannot be opened from another device.
+
 ## Check it on the real lights
 
 After an install or an update:
@@ -316,7 +380,7 @@ connected to the LMDI-100.
 
 ## Test status
 
-The newest program is `0f7f8c6`. It has been tested with simulated lights only. The tables name the version that each
+The newest program is `f21ea97`, which has the web UI and the fix of `0f7f8c6`. The tables name the version that each
 test on the real lights was made with, so a **Failed** for an older one shows why the next was needed.
 
 **Real LMDI-100** (firmware 1.20, loads 1, 2 and 3), from an iPhone, on 2026-12-29:
@@ -358,6 +422,16 @@ On 2026-12-30:
 | `51783cb`: plugged in again, bridge ready at 18:45:09 | **Works.** The iPhone read all three lights without an error 3 seconds later: 51, 96 and 58 % |
 | `51783cb`: all three tiles tapped off and on after that, 18:46 | **Works, but Living needed a second tap to go off**. That is what `0f7f8c6` fixes, see below |
 
+On 2026-12-31, with `f21ea97` on the office Pi:
+
+| Tested | Result |
+| --- | --- |
+| Update from `51783cb`, with a certificate made on the Pi and a login | Works. The Home app pairing was kept |
+| Web page in a browser on a Mac: all three lights switched on and off, and dimmed with the slider | **Works.** The LMDI-100 reported the new level after each of the 30 changes. On went back to the last brightness |
+| Home app after changes on the web page | Shows them |
+| Web page open, lights changed by something other than the bridge | Reported as working by the tester. In the log, Kitchen and Kitchen Island came on at 16:52:48 without a command from the bridge while the page was in use, and the page then switched them off. A motion sensor reported at the same moment, so that change may have come from the sensor and not from a switch |
+| Lights Pico switched off at about 17:57, iPhone connected | From the log only: the bridge disconnected the iPhone at 17:57:37, and it was back within the same second and got **No Response**. What the tiles showed was not noted |
+
 `73cbbdc` sent the levels to the open app when the Pico was back, which did not help. `a075c8d` made the
 app connect and read again: that works when the Pico is lost, not when it is back. `34b94c1` also
 announces the bridge again when the Pico is back, and in all four tests since the open app came back
@@ -374,7 +448,7 @@ the app's next look at the tile had to wait for it too. Now all of them come aft
 opening the app checks the connection. Opening the app was retested at 19:28; the bridge noticed the
 outage from the app's own reading, not from the 5-minute poll.
 
-**A tap right after opening the app could be lost: fixed in `0f7f8c6`, tested with simulated lights only.** On 2026-12-30 at
+**A tap right after opening the app could be lost: fixed in `0f7f8c6`. That tap itself has been tested with simulated lights only.** On 2026-12-30 at
 18:46:03 the iPhone connected, the bridge asked for all levels, and Living was tapped off in the same second. The LMDI-100
 acknowledged `LOAD 3 0`, but reported Living at 58 after that, and the app was told that the change was done. A second tap
 3 seconds later worked. It was the only one of 180 acknowledged commands in the log without effect, and the only one sent while the
@@ -383,8 +457,11 @@ simulated LMDI-100 now does the same, and with it the old program loses the tap 
 
 **Still open on the real lights:**
 
-- Everything `0f7f8c6` changed: a tap right after opening the app, and taps, sliders and the unplug test once more,
-  because every change now waits for the reported level.
+- A tap in the Home app right after opening it, or while it reconnects, which is what `0f7f8c6` fixed.
+- Taps and sliders in the Home app, and the whole unplug test, once more with `f21ea97`, because every change now waits for
+  the reported level. From the web page such changes work. The log of 2026-12-31 has no change to a light from the Home app.
+- The web page on a phone: every sign-in in the log of 2026-12-31 came from the Mac.
+- The web page while the Pico is unplugged.
 - Changes at the wall compared with the tiles for Kitchen and Kitchen Island (loads 1 and 2).
 - Scenes that switch several lights.
 - The LMDI-100 losing its power.
@@ -441,6 +518,9 @@ occupied: if a light comes on only then, suspect a stray signal.
   except `/var/lib/lights-bridge`. It joins the group that owns the serial port.
 - It listens on TCP 51827 for the Home app; HomeKit encrypts and authenticates
   that traffic itself.
+- The web UI, if it is set up, listens on `WebPort`: encrypted with HTTPS, or without a certificate only on the
+  computer itself. Passwords are kept only as salted scrypt hashes, in `/var/lib/lights-bridge/web-logins.json`
+  (0600; `doctor` checks). Anyone who has a workplace's password can use it from anywhere on the network.
 
 ## Development
 

@@ -37,6 +37,40 @@ bash /repo/install.sh doctor
 after=$(cat /opt/$N/config.yaml; python3 -c "import json; print(json.load(open('/var/lib/$N/$N.state'))['private_key'])")
 [ "$before" = "$after" ] || fail "config or pairing changed"
 
+echo "== web UI: off by default, then on with a certificate and a login"
+[ -z "$(ss -Hltn 'sport = :8443')" ] || fail "the web UI runs without WebPort"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=test -keyout /opt/$N/web.key -out /opt/$N/web.crt 2>/dev/null
+chown root:$N /opt/$N/web.key; chmod 640 /opt/$N/web.key
+cp /opt/$N/config.yaml /tmp/config.before
+printf 'WebPort: 8443\nWebCert: /opt/%s/web.crt\nWebKey: /opt/%s/web.key\nWorkplace.desk-1: Kitchen\n' $N $N >> /opt/$N/config.yaml
+bash /repo/install.sh
+sleep 3
+if bash /repo/install.sh doctor; then fail "doctor missed that there is no login"; fi
+word=$(head -c 12 /dev/urandom | base64)          # made up here, for this test only
+printf 'tester\n%s\n%s\n' "$word" "$word" | bash /repo/install.sh login desk-1
+bash /repo/install.sh doctor
+if grep -F "$word" /var/lib/$N/web-logins.json; then fail "the password itself was stored"; fi
+python3 - "$word" <<'EOF' || fail "the web UI does not work as a service"
+import json, ssl, sys, urllib.error, urllib.request
+tls = ssl.create_default_context(cafile='/opt/lights-bridge/web.crt')
+tls.check_hostname = False
+def ask(path, body=None, cookie=''):
+    r = urllib.request.Request('https://127.0.0.1:8443/w/desk-1' + path, json.dumps(body).encode() if body else None,
+                               {'Content-Type': 'application/json', 'Cookie': cookie})
+    return urllib.request.urlopen(r, context=tls)
+assert b'/ui.js' in ask('').read()
+try:
+    sys.exit(f'without signing in: {ask("/lights").read()}')
+except urllib.error.HTTPError as e:
+    assert e.code == 401, e.code
+cookie = ask('/login', {'username': 'tester', 'password': sys.argv[1]}).headers['Set-Cookie'].split(';')[0]
+answer = json.load(ask('/lights/1', {'level': 40}, cookie))
+assert answer['lights'] == [{'load': 1, 'name': 'Kitchen', 'level': 40}], answer
+EOF
+cp /tmp/config.before /opt/$N/config.yaml
+bash /repo/install.sh
+sleep 3
+
 echo "== doctor notices a stopped service"
 systemctl stop $N
 if bash /repo/install.sh doctor; then fail "doctor missed it"; fi

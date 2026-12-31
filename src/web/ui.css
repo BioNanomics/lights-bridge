@@ -1,0 +1,42 @@
+:root {
+  --page: #f3f2ef; --card: #fff; --text: #1d1c1a; --quiet: #66625b; --line: #cfcbc3;
+  --lit: #f5b82e; --on-lit: #1d1c1a; --error: #a4210f; --error-page: #fbe6e2;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #161513; --card: #24221f; --text: #f3f1ec; --quiet: #aaa59b; --line: #4a463f;
+    --error: #ffb4a6; --error-page: #47190f;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--page); color: var(--text); font: 1.0625rem/1.4 system-ui, sans-serif; }
+main {
+  max-width: 28rem; margin: 0 auto;
+  padding: max(1rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom));
+}
+header { display: flex; justify-content: space-between; align-items: center; min-height: 3rem; margin-bottom: .75rem; }
+h1 { margin: 0; font-size: 1.75rem; }
+button, input { font: inherit; color: inherit; }
+button {
+  min-height: 2.75rem; padding: 0 1.1rem; border: 1px solid var(--line); border-radius: .75rem;
+  background: var(--card); cursor: pointer;
+}
+button:disabled, input:disabled { opacity: .45; cursor: default; }
+:focus-visible { outline: 3px solid var(--lit); outline-offset: 2px; }
+#message { margin: 0 0 1rem; padding: .75rem 1rem; border-radius: .75rem; background: var(--error-page); color: var(--error); }
+form { display: grid; gap: 1rem; }
+label { display: grid; gap: .3rem; color: var(--quiet); }
+form input {
+  min-height: 2.75rem; padding: 0 .75rem; border: 1px solid var(--line); border-radius: .75rem;
+  background: var(--card); color: var(--text);
+}
+form button, .power[aria-pressed="true"] { background: var(--lit); border-color: var(--lit); color: var(--on-lit); font-weight: 600; }
+ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .75rem; }
+li { padding: 1rem; border-radius: 1rem; background: var(--card); }
+.row { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.name { display: block; }
+.level { color: var(--quiet); font-variant-numeric: tabular-nums; }
+.lost .level { color: var(--error); }
+.power { min-width: 4.5rem; }
+.slider { display: block; width: 100%; height: 2.75rem; margin: .5rem 0 0; accent-color: var(--lit); touch-action: pan-y; }

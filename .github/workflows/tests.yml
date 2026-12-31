@@ -21,7 +21,7 @@ jobs:
           python-version: '3.13'
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s test -v
-      - run: shellcheck install.sh test/install/*.sh
+      - run: shellcheck install.sh test/*.sh test/install/*.sh
 
   install:
     name: install on a clean Pi OS stand-in (arm64, systemd)

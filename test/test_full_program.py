@@ -193,6 +193,7 @@ class FullProgram(unittest.TestCase):
         self.room = Room(os.path.join(self.dir, 'ports', 'Lights_pico'))
         self.addCleanup(self.room.close)
         self.driver = None
+        self.config = []   # more lines for config.yaml
 
     def start(self, poll=0):
         with socket.socket() as s:
@@ -201,7 +202,8 @@ class FullProgram(unittest.TestCase):
         config = os.path.join(self.dir, 'config.yaml')
         with open(config, 'w') as f:
             f.write(f'Port: {self.room.link}\nStateFile: {self.dir}/hap.state\nHomeKitPort: {port}\n'
-                    f'PollSeconds: {poll}\nLight.Kitchen: 1\nLight.Kitchen Island: 2\nLight.Living: 3\n')
+                    f'PollSeconds: {poll}\nLight.Kitchen: 1\nLight.Kitchen Island: 2\nLight.Living: 3\n'
+                    + ''.join(f'{line}\n' for line in self.config))
         built = []
         real = lb.build_driver
 
