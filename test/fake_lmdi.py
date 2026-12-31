@@ -18,6 +18,8 @@ While it runs, type a line to play the room:
     switch 1 70    someone sets load 1 to 70% at the wall (sends S:LOAD 1 70)
     broken 2       load 2 can no longer be read (GETLOAD answers 255)
     online         the LMDI-100 restarts (sends S:ONLINE, forgets STATUS LOAD)
+    unplug         the Pico goes offline: the port stays, commands are lost
+    plug           the Pico is back
     levels         show every load's level
     quit
 
@@ -34,15 +36,23 @@ import tty
 
 UNREADABLE = 255
 
+# After GETLOAD the real LMDI-100 also reports every load with S:LOAD, one by one.
+REPORT_GAP_S = 0.05
+
 
 class FakeLmdi:
     def __init__(self, fd, loads):
         self.fd = fd
         self.levels = {n: 0 for n in loads}
         self.subscribed = False
+        self.plugged = True
         self.buf = b''
+        self.reports = []     # loads still to be reported after GETLOAD
+        self.report_at = 0.0
 
     def say(self, text):
+        if not self.plugged:
+            return
         os.write(self.fd, text.encode('ascii') + b'\r\n')
         print(f'  LMDI -> {text}')
 
@@ -71,6 +81,10 @@ class FakeLmdi:
                 self.say(f'R:ERROR {line}')
                 return
             self.say(f'R:LOAD {words[1]} {words[2]}')
+            if self.reports:
+                # Seen on the real one on 2026-12-30, 18:46:03: acknowledged, no effect.
+                print('  (ignored: still reporting levels)')
+                return
             for n in ids:
                 if n in self.levels and self.levels[n] != UNREADABLE:
                     self.changed(n, int(words[2]))
@@ -81,6 +95,9 @@ class FakeLmdi:
                 return
             for n in ids:
                 self.say(f'R:GETLOAD {n} {self.levels.get(n, UNREADABLE)}')
+            if self.subscribed:
+                self.reports = [n for n in ids if self.levels.get(n, UNREADABLE) != UNREADABLE]
+                self.report_at = time.monotonic() + REPORT_GAP_S
         elif verb == 'STATUS' and len(words) == 2:
             what = words[1].upper()
             if what in ('LOAD', 'ALL'):
@@ -95,7 +112,17 @@ class FakeLmdi:
         else:
             self.say(f'R:ERROR {line}')
 
+    def tick(self):
+        """Send the next line of the report, when it is time. Call this often."""
+        if self.reports and time.monotonic() >= self.report_at:
+            n = self.reports[0]
+            self.say(f'S:LOAD {n} {self.levels[n]}')
+            self.reports.pop(0)
+            self.report_at = time.monotonic() + REPORT_GAP_S
+
     def feed(self, data):
+        if not self.plugged:   # PtyServer keeps the port and drops the bytes
+            return
         self.buf += data
         parts = re.split(rb'[\r\n\x00]', self.buf)
         self.buf = parts.pop()
@@ -120,13 +147,19 @@ class FakeLmdi:
             print(f'  load {words[1]} now answers {UNREADABLE}')
         elif words[0] == 'online':
             self.subscribed = False
+            self.reports = []
             self.say('S:ONLINE')
+        elif words[0] in ('unplug', 'plug'):
+            self.plugged = words[0] == 'plug'
+            self.buf = b''
+            self.reports = []
+            print(f'  the Pico is {"back" if self.plugged else "offline"}')
         elif words[0] == 'levels':
             for n, level in self.levels.items():
                 print(f'  load {n}: {level}')
             print(f'  subscribed to STATUS LOAD: {self.subscribed}')
         else:
-            print('  ? try: switch <load> <0-100> | broken <load> | online | levels | quit')
+            print('  ? try: switch <load> <0-100> | broken <load> | online | unplug | plug | levels | quit')
         return True
 
 
@@ -186,7 +219,8 @@ def main():
     typed = b''
     try:
         while True:
-            ready, _, _ = select.select([fd, sys.stdin], [], [])
+            ready, _, _ = select.select([fd, sys.stdin], [], [], 0.02)
+            lmdi.tick()
             if fd in ready:
                 try:
                     data = os.read(fd, 1024)
