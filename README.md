@@ -195,8 +195,9 @@ After editing the `Light.` lines: `sudo systemctl restart lights-bridge.service`
 ## Web UI
 
 A page on a phone that controls the lights of one workplace, without the Home app. Each light has an on/off
-button and a brightness slider. It is off until you set it up, and has been **tested with simulated lights only**.
-You can [try it that way](#try-the-web-ui) on your own computer.
+button and a brightness slider. It is off until you set it up. It works with the real lights from a browser on a Mac;
+a phone has not been tried yet, see [Test status](#test-status). You can [try it with simulated
+lights](#try-the-web-ui) on your own computer.
 
 Each workplace has one username and password, shared by whoever works there, and its own list of lights.
 
@@ -226,8 +227,8 @@ Each workplace has one username and password, shared by whoever works there, and
    sudo ./install.sh doctor
    ```
 4. Make a QR code of the address `https://NAME.local:8443/w/desk-1`, for example with
-   `qrencode -o desk-1.png "https://NAME.local:8443/w/desk-1"`, and put it at the workplace. The code holds
-   only the address, no password.
+   `qrencode -o desk-1.png "https://NAME.local:8443/w/desk-1"` (`sudo apt install qrencode` if the Pi does not have
+   it), and put it at the workplace. The code holds only the address, no password.
 
 How it behaves:
 
@@ -378,7 +379,7 @@ connected to the LMDI-100.
 
 ## Test status
 
-The newest program is `0f7f8c6`. It has been tested with simulated lights only. The tables name the version that each
+The newest program is `f21ea97`, which has the web UI and the fix of `0f7f8c6`. The tables name the version that each
 test on the real lights was made with, so a **Failed** for an older one shows why the next was needed.
 
 **Real LMDI-100** (firmware 1.20, loads 1, 2 and 3), from an iPhone, on 2026-12-29:
@@ -420,6 +421,15 @@ On 2026-12-30:
 | `51783cb`: plugged in again, bridge ready at 18:45:09 | **Works.** The iPhone read all three lights without an error 3 seconds later: 51, 96 and 58 % |
 | `51783cb`: all three tiles tapped off and on after that, 18:46 | **Works, but Living needed a second tap to go off**. That is what `0f7f8c6` fixes, see below |
 
+On 2026-12-31, with `f21ea97` on the office Pi:
+
+| Tested | Result |
+| --- | --- |
+| Update from `51783cb`, with a certificate made on the Pi and a login | Works. The Home app pairing was kept |
+| Web page in a browser on a Mac: all three lights switched on and off, and dimmed with the slider | **Works.** The LMDI-100 reported the new level after each of the 30 changes. On went back to the last brightness |
+| Home app after changes on the web page | Shows them |
+| Lights Pico lost at about 17:57, iPhone connected | From the log only: the bridge disconnected the iPhone at 17:57:37, and it was back within the same second and got **No Response**. Why the Pico stopped answering, and what the tiles showed, was not noted |
+
 `73cbbdc` sent the levels to the open app when the Pico was back, which did not help. `a075c8d` made the
 app connect and read again: that works when the Pico is lost, not when it is back. `34b94c1` also
 announces the bridge again when the Pico is back, and in all four tests since the open app came back
@@ -436,7 +446,7 @@ the app's next look at the tile had to wait for it too. Now all of them come aft
 opening the app checks the connection. Opening the app was retested at 19:28; the bridge noticed the
 outage from the app's own reading, not from the 5-minute poll.
 
-**A tap right after opening the app could be lost: fixed in `0f7f8c6`, tested with simulated lights only.** On 2026-12-30 at
+**A tap right after opening the app could be lost: fixed in `0f7f8c6`. That tap itself has been tested with simulated lights only.** On 2026-12-30 at
 18:46:03 the iPhone connected, the bridge asked for all levels, and Living was tapped off in the same second. The LMDI-100
 acknowledged `LOAD 3 0`, but reported Living at 58 after that, and the app was told that the change was done. A second tap
 3 seconds later worked. It was the only one of 180 acknowledged commands in the log without effect, and the only one sent while the
@@ -445,8 +455,10 @@ simulated LMDI-100 now does the same, and with it the old program loses the tap 
 
 **Still open on the real lights:**
 
-- Everything `0f7f8c6` changed: a tap right after opening the app, and taps, sliders and the unplug test once more,
-  because every change now waits for the reported level.
+- A tap in the Home app right after opening it, or while it reconnects, which is what `0f7f8c6` fixed.
+- Taps and sliders in the Home app, and the whole unplug test, once more with `f21ea97`, because every change now waits for
+  the reported level. From the web page such changes work.
+- The web page on a phone, a change at the wall while the page is open, and the page while the Pico is unplugged.
 - Changes at the wall compared with the tiles for Kitchen and Kitchen Island (loads 1 and 2).
 - Scenes that switch several lights.
 - The LMDI-100 losing its power.
