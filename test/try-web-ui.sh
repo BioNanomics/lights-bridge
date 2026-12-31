@@ -113,7 +113,9 @@ echo
 echo "Here in Terminal you play the room. Type one of these and press Enter:"
 help
 while printf 'room> ' && IFS= read -r line; do
-    kill -0 "${PROGRAMS[0]}" 2>/dev/null && kill -0 "${PROGRAMS[1]}" 2>/dev/null || problem "a program stopped by itself. See .try-web-ui/bridge.log and .try-web-ui/lights.log"
+    if ! kill -0 "${PROGRAMS[0]}" 2>/dev/null || ! kill -0 "${PROGRAMS[1]}" 2>/dev/null; then
+        problem "a program stopped by itself. See .try-web-ui/bridge.log and .try-web-ui/lights.log"
+    fi
     read -r word load level more <<<"$line"
     case $word in
         '') ;;
