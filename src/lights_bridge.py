@@ -507,15 +507,19 @@ def build_driver(settings, line, apps=None):
             self.asking = None
 
         async def on_get(self, context):
+            await self.refresh()
+            apps.read(context.client_addr, context.characteristic.broker, line.answering)
+            if not line.answering:
+                raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE)
+            return context.characteristic.get_value()
+
+        async def refresh(self):
+            """Ask for the levels if the LMDI-100 has been silent for a while."""
             if line.answering and (self.asking or time.monotonic() - line.heard_at > FRESH_S):
                 # One question for all the values of all the lights that are being read.
                 if not self.asking:
                     self.asking = asyncio.ensure_future(self.ask())
                 await asyncio.shield(self.asking)
-            apps.read(context.client_addr, context.characteristic.broker, line.answering)
-            if not line.answering:
-                raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE)
-            return context.characteristic.get_value()
 
         async def ask(self):
             try:
@@ -533,44 +537,16 @@ def build_driver(settings, line, apps=None):
 
         def __init__(self, light):
             self.light = light
-            self.turn = asyncio.Lock()
-            self.newest = 0   # the number of the change that came last
 
         async def on_set(self, values, context):
-            light = self.light
             by_name = {char.display_name: value for char, value in values.items()}
-            change = '%s set %s (load %d) to %s' % (
-                host_of(context.client_addr), light.display_name, light.load,
-                ', '.join(f'{name}={value!r}' for name, value in by_name.items()))
-            self.newest += 1
-            number, cancelled = self.newest, threading.Event()
             try:
-                # One at a time, in the order they came: On goes back to the brightness
-                # that the change before it set.
-                async with self.turn:
-                    level = wanted_level(by_name, light.dim)
-                    await asyncio.get_running_loop().run_in_executor(
-                        None, line.change, light.load, level, cancelled.is_set, lambda: self.newest != number)
-                    if level > 0:
-                        light.dim = level
+                await self.light.change(by_name, host_of(context.client_addr))
             except ValueError as e:
-                log.error('%s: refused, not sent: %s', change, e)
                 raise HapStatusError(HAP_SERVER_STATUS.INVALID_VALUE_IN_REQUEST) from e
-            except OSError as e:
-                log.error('%s: error, could not reach the LMDI-100 at %s: %s', change, line.path, e)
+            except (OSError, NotDone) as e:
                 # The write is undone, and the Home app shows the light as not responding.
                 raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE) from e
-            except NotDone as e:
-                log.error('%s: error, not done: %s', change, e)
-                if not isinstance(e, Replaced) and 0 <= line.levels.get(light.load, UNKNOWN_LEVEL) <= 100:
-                    asyncio.get_running_loop().call_soon(light.show, line.levels[light.load])
-                raise HapStatusError(HAP_SERVER_STATUS.SERVICE_COMMUNICATION_FAILURE) from e
-            except asyncio.CancelledError:
-                cancelled.set()   # the thread may still be at it: do not let it send later
-                log.error('%s: error, it took too long or the app hung up', change)
-                raise
-            log.info('%s: sent level %d, done', change, level)
-            asyncio.get_running_loop().call_soon(light.show, level)
 
     class Light(Accessory):
         category = CATEGORY_LIGHTBULB
@@ -581,6 +557,8 @@ def build_driver(settings, line, apps=None):
             super().__init__(driver, name, aid=AID_BASE + load)
             self.load = load
             self.dim = saved.get(load)   # the level On goes back to
+            self.turn = asyncio.Lock()
+            self.newest = 0              # the number of the change that came last
             self.set_info_service(manufacturer='Wattstopper (DLM)', model='LMDI-100 load',
                                   serial_number=f'load-{load}')
             svc = self.add_preload_service('Lightbulb', chars=['Brightness'])
@@ -595,6 +573,44 @@ def build_driver(settings, line, apps=None):
         def available(self):
             """False makes the Home app show "No Response" when it reads the light."""
             return line.answering
+
+        async def change(self, values, who):
+            """Set the light, and return when it is done.
+
+            values has 'On', 'Brightness' or both. Raises ValueError for a change that is not
+            understood, OSError if the LMDI-100 is lost, NotDone if the light did not follow.
+            """
+            change = '%s set %s (load %d) to %s' % (
+                who, self.display_name, self.load,
+                ', '.join(f'{name}={value!r}' for name, value in values.items()))
+            self.newest += 1
+            number, cancelled = self.newest, threading.Event()
+            try:
+                # One at a time, in the order they came: On goes back to the brightness
+                # that the change before it set.
+                async with self.turn:
+                    level = wanted_level(values, self.dim)
+                    await asyncio.get_running_loop().run_in_executor(
+                        None, line.change, self.load, level, cancelled.is_set, lambda: self.newest != number)
+                    if level > 0:
+                        self.dim = level
+            except ValueError as e:
+                log.error('%s: refused, not sent: %s', change, e)
+                raise
+            except OSError as e:
+                log.error('%s: error, could not reach the LMDI-100 at %s: %s', change, line.path, e)
+                raise
+            except NotDone as e:
+                log.error('%s: error, not done: %s', change, e)
+                if not isinstance(e, Replaced) and 0 <= line.levels.get(self.load, UNKNOWN_LEVEL) <= 100:
+                    asyncio.get_running_loop().call_soon(self.show, line.levels[self.load])
+                raise
+            except asyncio.CancelledError:
+                cancelled.set()   # the thread may still be at it: do not let it send later
+                log.error('%s: error, it took too long or the app hung up', change)
+                raise
+            log.info('%s: sent level %d, done', change, level)
+            asyncio.get_running_loop().call_soon(self.show, level)
 
         def show(self, level):
             """Show a level in the Home app: off keeps the brightness to come back to."""
