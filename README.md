@@ -2,7 +2,8 @@
 
 Control Wattstopper DLM lights from the Apple Home app on an iPhone. This program runs on
 a Raspberry Pi and appears in the Home app as **Lights**, with one tile per light.
-A change made at the wall shows in the Home app too.
+A change made at the wall shows in the Home app too. It can also serve a [web page](#web-ui)
+that controls the lights of one workplace.
 
 This repository is only the lights program. Carrying its commands over WiFi to the
 lights controller is the job of `remote-serial-pico-v2`, which you install first.
@@ -428,7 +429,8 @@ On 2026-12-31, with `f21ea97` on the office Pi:
 | Update from `51783cb`, with a certificate made on the Pi and a login | Works. The Home app pairing was kept |
 | Web page in a browser on a Mac: all three lights switched on and off, and dimmed with the slider | **Works.** The LMDI-100 reported the new level after each of the 30 changes. On went back to the last brightness |
 | Home app after changes on the web page | Shows them |
-| Lights Pico lost at about 17:57, iPhone connected | From the log only: the bridge disconnected the iPhone at 17:57:37, and it was back within the same second and got **No Response**. Why the Pico stopped answering, and what the tiles showed, was not noted |
+| Web page open, lights changed by something other than the bridge | Reported as working by the tester. In the log, Kitchen and Kitchen Island came on at 16:52:48 without a command from the bridge while the page was in use, and the page then switched them off. A motion sensor reported at the same moment, so that change may have come from the sensor and not from a switch |
+| Lights Pico switched off at about 17:57, iPhone connected | From the log only: the bridge disconnected the iPhone at 17:57:37, and it was back within the same second and got **No Response**. What the tiles showed was not noted |
 
 `73cbbdc` sent the levels to the open app when the Pico was back, which did not help. `a075c8d` made the
 app connect and read again: that works when the Pico is lost, not when it is back. `34b94c1` also
@@ -457,8 +459,9 @@ simulated LMDI-100 now does the same, and with it the old program loses the tap 
 
 - A tap in the Home app right after opening it, or while it reconnects, which is what `0f7f8c6` fixed.
 - Taps and sliders in the Home app, and the whole unplug test, once more with `f21ea97`, because every change now waits for
-  the reported level. From the web page such changes work.
-- The web page on a phone, a change at the wall while the page is open, and the page while the Pico is unplugged.
+  the reported level. From the web page such changes work. The log of 2026-12-31 has no change to a light from the Home app.
+- The web page on a phone: every sign-in in the log of 2026-12-31 came from the Mac.
+- The web page while the Pico is unplugged.
 - Changes at the wall compared with the tiles for Kitchen and Kitchen Island (loads 1 and 2).
 - Scenes that switch several lights.
 - The LMDI-100 losing its power.
